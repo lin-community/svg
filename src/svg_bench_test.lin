@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import draw2d
 import std.testing
 
 @Bench
@@ -10,6 +11,23 @@ fun BenchSvgParseAndSanitize(b: ^testing.Bench) {
 	b.Iter { =>
 		match SanitizeSvg(src) {
 			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSvgSanitizeInto(b: ^testing.Bench) {
+	let src = """
+		<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" fill="none" stroke="#22d3ee" stroke-width="2"/></svg>
+		"""
+	let srcBytes = src.Bytes()
+	let dst = List[U8].WithCapacity(512)
+	b.SetBytes(srcBytes.Len())
+	b.Iter { =>
+		dst.Clear()
+		match SanitizeSvgInto(srcBytes, dst) {
+			.Ok(n) => b.Keep(n)
 			.Err(_) => b.Keep(0)
 		}
 	}
@@ -27,6 +45,77 @@ fun BenchSvgRasterize32x32(b: ^testing.Bench) {
 	b.Iter { =>
 		match RasterizeSvgRgba(doc, 32, 32, 0u32) {
 			.Ok(px) => b.Keep(px.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSvgRasterizeIntoCanvas32x32(b: ^testing.Bench) {
+	let src = """
+		<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" fill="#0ea5e9"/><path d="M5 12l5 5 9-9" fill="none" stroke="#ffffff" stroke-width="2"/></svg>
+		"""
+	let doc = match ParseSvg(src, true) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let canvasBox = box draw2d.CanvasRgba.NewFilled(32, 32, 0u32)
+	b.Iter { =>
+		var canvas = *canvasBox
+		match RasterizeSvgIntoCanvas(doc, var canvas, 0u32) {
+			.Ok(_) => {
+				*canvasBox = canvas
+				b.Keep(canvas.GetPixel(16, 16) as I64)
+			}
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSvgPathParseAndFlatten(b: ^testing.Bench) {
+	let d = "M 10 10 20 10 h 10 v 10 C 30 30 20 40 10 40 s -5 -10 0 -15 Q 5 20 10 15 t 5 -5 A 5 5 0 0 1 20 10 Z"
+	let cmds = List[PathCmd].WithCapacity(32)
+	let subs = List[Subpath].WithCapacity(8)
+	let id = Affine2D.Identity()
+	b.SetBytes(d.Len())
+	b.Iter { =>
+		cmds.Clear()
+		subs.Clear()
+		match ParsePathDataInto(d, cmds) {
+			.Ok(_) => {
+				FlattenPathInto(cmds, id, subs)
+				b.Keep(subs.Len())
+			}
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSvgParseColor(b: ^testing.Bench) {
+	let samples: List[String] = [
+		"#0ea5e9", "#fff", "rgba(15, 23, 42, 0.5)", "indigo", "none", " #22D3EE80 ",
+	]
+	let idx: List[I64] = [0]
+	b.Iter { =>
+		let pos = idx[0] % samples.Len()
+		idx.Set(0, idx[0] + 1)
+		match ParseSvgColor(samples[pos]) {
+			.Ok(.Some(c)) => b.Keep(c as I64)
+			.Ok(.None) => b.Keep(0)
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchSvgParseTransform(b: ^testing.Bench) {
+	let t = "translate(10.5, -20.25) scale(1.5, 2.0) rotate(45, 12, 12)"
+	b.SetBytes(t.Len())
+	b.Iter { =>
+		match ParseTransform(t) {
+			.Ok(m) => b.Keep((m.e * 100.0) as I64)
 			.Err(_) => b.Keep(0)
 		}
 	}

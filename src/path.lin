@@ -19,19 +19,37 @@ pub struct Subpath {
 	pub closed: Bool
 }
 
+// 0 = other, 1 = whitespace/comma separator, 2 = SVG path command letter.
+const PATH_BYTE_CLS: Slice[U8] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+	2u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 2u8, 0u8, 0u8, 0u8, 2u8,
+	0u8, 2u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@Inline
 fun SkipSep(bs: Slice[U8], pos: I64) -> I64 {
 	var i = pos
 	let n = bs.Len()
-	for i < n && (bs[i] == b' ' || bs[i] == b'\t' || bs[i] == b'\n' || bs[i] == b'\r' || bs[i] == b',') {
+	for i < n && PATH_BYTE_CLS[bs[i] as I64] == 1u8 {
 		i += 1
 	}
 	i
 }
 
+@Inline
 fun IsCmdByte(b: U8) -> Bool {
-	b == b'M' || b == b'm' || b == b'L' || b == b'l' || b == b'H' || b == b'h' || b == b'V' ||
-		b == b'v' || b == b'C' || b == b'c' || b == b'S' || b == b's' || b == b'Q' || b == b'q' ||
-		b == b'T' || b == b't' || b == b'A' || b == b'a' || b == b'Z' || b == b'z'
+	PATH_BYTE_CLS[b as I64] == 2u8
 }
 
 struct NumRead {
@@ -80,7 +98,7 @@ fun ReadPathNumber(bs: Slice[U8], pos: I64) -> ?NumRead {
 	if !sawDigit {
 		return .None
 	}
-	match F64.Parse(String.FromBytes(bs[start..i])) {
+	match ParseSvgF64Slice(bs, start, i) {
 		.Some(v) => .Some(NumRead{ val: v; next: i })
 		.None => .None
 	}
@@ -100,11 +118,23 @@ fun ReadArcFlag(bs: Slice[U8], pos: I64) -> ?FlagRead {
 	.None
 }
 
-/// Parses an SVG `d` path string into normalized absolute `PathCmd` entries.
-pub fun ParsePathData(d: String) -> List[PathCmd] ! SvgError {
-	let bs = d.Bytes()
+/// Appends normalized absolute `PathCmd` entries parsed from `d` directly into `dst`,
+/// returning the count appended. Rolls back `dst` to its original length on error.
+pub fun ParsePathDataInto(d: String, dst: List[PathCmd]) -> I64 ! SvgError {
+	let startLen = dst.Len()
+	match ParsePathDataAppend(d.Bytes(), dst, startLen) {
+		.Ok(added) => .Ok(added)
+		.Err(e) => {
+			for dst.Len() > startLen {
+				_ = dst.Pop()
+			}
+			.Err(e)
+		}
+	}
+}
+
+fun ParsePathDataAppend(bs: Slice[U8], out: List[PathCmd], startLen: I64) -> I64 ! SvgError {
 	let n = bs.Len()
-	let out: List[PathCmd] = []
 	var i: I64 = 0
 	var cmd: U8 = 0u8
 	var curX = 0.0
@@ -120,7 +150,7 @@ pub fun ParsePathData(d: String) -> List[PathCmd] ! SvgError {
 		if i >= n {
 			break
 		}
-		if out.Len() >= MAX_PATH_COMMANDS {
+		if out.Len() - startLen >= MAX_PATH_COMMANDS {
 			return .Err(SvgError.New(.LimitExceeded, "path command count exceeds MAX_PATH_COMMANDS"))
 		}
 		if IsCmdByte(bs[i]) {
@@ -373,6 +403,15 @@ pub fun ParsePathData(d: String) -> List[PathCmd] ! SvgError {
 			return .Err(SvgError.New(.InvalidPath, "unexpected path command"))
 		}
 	}
+	.Ok(out.Len() - startLen)
+}
+
+/// Parses an SVG `d` path string into normalized absolute `PathCmd` entries.
+pub fun ParsePathData(d: String) -> List[PathCmd] ! SvgError {
+	let est = d.Len() / 6 + 4
+	let cap = if est > 256 { 256 } else { est }
+	let out = List[PathCmd].WithCapacity(cap)
+	_ = try ParsePathDataAppend(d.Bytes(), out, 0)
 	.Ok(out)
 }
 
@@ -452,20 +491,32 @@ fun FlattenArc(
 	if segs > 64 {
 		segs = 64
 	}
+	// Incremental rotation avoids per-step transcendental Cos/Sin calls.
+	let step = dTheta / segs as F64
+	let cosStep = math.Cos(step)
+	let sinStep = math.Sin(step)
+	var cosA = math.Cos(theta1)
+	var sinA = math.Sin(theta1)
+	let cosPhiRx = cosPhi * rx
+	let sinPhiRy = sinPhi * ry
+	let sinPhiRx = sinPhi * rx
+	let cosPhiRy = cosPhi * ry
 	var k: I64 = 1
 	for k <= segs {
-		let ang = theta1 + dTheta * (k as F64 / segs as F64)
-		let px = cx + cosPhi * rx * math.Cos(ang) - sinPhi * ry * math.Sin(ang)
-		let py = cy + sinPhi * rx * math.Cos(ang) + cosPhi * ry * math.Sin(ang)
+		let nextCos = cosA * cosStep - sinA * sinStep
+		let nextSin = sinA * cosStep + cosA * sinStep
+		cosA = nextCos
+		sinA = nextSin
+		let px = cx + cosPhiRx * cosA - sinPhiRy * sinA
+		let py = cy + sinPhiRx * cosA + cosPhiRy * sinA
 		dst.Push(mat.Apply(px, py))
 		k += 1
 	}
 }
 
-/// Flattens `cmds` transformed by `mat` into polyline `Subpath`s ready for rendering.
-pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
-	let out: List[Subpath] = []
-	var curPts: List[Pt2] = []
+/// Flattens `cmds` transformed by `mat` and appends polyline `Subpath`s into `dst`.
+pub fun FlattenPathInto(cmds: List[PathCmd], mat: Affine2D, dst: List[Subpath]) {
+	var curPts = List[Pt2].WithCapacity(16)
 	var curX = 0.0
 	var curY = 0.0
 	var startX = 0.0
@@ -476,8 +527,8 @@ pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
 		match cmds[i] {
 			.MoveTo(x, y) => {
 				if curPts.Len() > 0 {
-					out.Push(Subpath{ pts: curPts; closed: false })
-					curPts = []
+					dst.Push(Subpath{ pts: curPts; closed: false })
+					curPts = List[Pt2].WithCapacity(16)
 				}
 				curPts.Push(mat.Apply(x, y))
 				curX = x
@@ -498,12 +549,19 @@ pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
 					curPts.Push(mat.Apply(curX, curY))
 				}
 				let steps: I64 = 16
+				let invSteps = 1.0 / 16.0
 				var k: I64 = 1
 				for k <= steps {
-					let t = k as F64 / steps as F64
+					let t = k as F64 * invSteps
 					let mt = 1.0 - t
-					let px = mt * mt * mt * curX + 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t * x
-					let py = mt * mt * mt * curY + 3.0 * mt * mt * t * y1 + 3.0 * mt * t * t * y2 + t * t * t * y
+					let mt2 = mt * mt
+					let t2 = t * t
+					let b0 = mt2 * mt
+					let b1 = 3.0 * mt2 * t
+					let b2 = 3.0 * mt * t2
+					let b3 = t2 * t
+					let px = b0 * curX + b1 * x1 + b2 * x2 + b3 * x
+					let py = b0 * curY + b1 * y1 + b2 * y2 + b3 * y
 					curPts.Push(mat.Apply(px, py))
 					k += 1
 				}
@@ -515,12 +573,16 @@ pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
 					curPts.Push(mat.Apply(curX, curY))
 				}
 				let steps: I64 = 12
+				let invSteps = 1.0 / 12.0
 				var k: I64 = 1
 				for k <= steps {
-					let t = k as F64 / steps as F64
+					let t = k as F64 * invSteps
 					let mt = 1.0 - t
-					let px = mt * mt * curX + 2.0 * mt * t * x1 + t * t * x
-					let py = mt * mt * curY + 2.0 * mt * t * y1 + t * t * y
+					let b0 = mt * mt
+					let b1 = 2.0 * mt * t
+					let b2 = t * t
+					let px = b0 * curX + b1 * x1 + b2 * x
+					let py = b0 * curY + b1 * y1 + b2 * y
 					curPts.Push(mat.Apply(px, py))
 					k += 1
 				}
@@ -537,8 +599,8 @@ pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
 			}
 			.Close => {
 				if curPts.Len() > 0 {
-					out.Push(Subpath{ pts: curPts; closed: true })
-					curPts = []
+					dst.Push(Subpath{ pts: curPts; closed: true })
+					curPts = List[Pt2].WithCapacity(16)
 				}
 				curX = startX
 				curY = startY
@@ -547,7 +609,13 @@ pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
 		i += 1
 	}
 	if curPts.Len() > 0 {
-		out.Push(Subpath{ pts: curPts; closed: false })
+		dst.Push(Subpath{ pts: curPts; closed: false })
 	}
+}
+
+/// Flattens `cmds` transformed by `mat` into polyline `Subpath`s ready for rendering.
+pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
+	let out = List[Subpath].WithCapacity(4)
+	FlattenPathInto(cmds, mat, out)
 	out
 }

@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import draw2d
 import std.strings
 import std.testing
 
@@ -626,4 +627,174 @@ fun TestSvgSanitizeElementInMemoryTree(t: ^testing.Test) {
 	t.Equal(clean.children[0].tag, "rect")
 	t.Equal(clean.children[0].attrs.Len(), 2)
 	t.Assert(SanitizeElement(SvgElement{ tag: "script"; attrs: []; children: [] }).IsNone())
+}
+
+@Test
+fun TestSvgStreamingSanitizerParityRollbackAndObfuscation(t: ^testing.Test) {
+	// Differential parity: streaming SanitizeSvg / SanitizeSvgInto must match ParseSvg(x, true).ToSafeSvgString().
+	let cases: List[String] = [
+		##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z" fill="none" stroke="#22d3ee"/></svg>"##,
+		#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>evil()</script><g><script>nested()</script></g><g>dropText<rect x="1" y="2" width="3" height="4"/></g><text x="4" y="20">A &amp; B &lt; "C" 'D'</text></svg>"#,
+		"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"url(#ok)\" style=\"-M\toZ-BiNdInG:url(http://evil)\" filter=\"url(#a) url(https://evil/b)\"/><a xlink:href=\"  #local \"><circle cx=\"5\" cy=\"5\" r=\"4\"/></a></svg>",
+		#"<svg xmlns="http://www.w3.org/2000/svg"><title>Clean Title</title><foreignObject><div>nope</div></foreignObject></svg>"#,
+	]
+	let dst = List[U8].WithCapacity(512)
+	var i: I64 = 0
+	for i < cases.Len() {
+		let src = cases[i]
+		let domDoc = match ParseSvgSlice(src.Bytes(), true) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail("ParseSvgSlice failed on case " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		let domStr = domDoc.ToSafeSvgString()
+		let streamStr = match SanitizeSvg(src) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail("SanitizeSvg failed on case " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		t.Equal(streamStr, domStr, "streaming sanitizer must match DOM sanitizer on case " + i.ToString())
+
+		dst.Clear()
+		dst.AppendSlice("PFX:".Bytes())
+		let written = match SanitizeSvgInto(src.Bytes(), dst) {
+			.Ok(n) => n
+			.Err(e) => {
+				t.Fail("SanitizeSvgInto failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(written, domStr.Len(), "SanitizeSvgInto written len")
+		t.Equal(String.FromBytes(dst[0..4]), "PFX:", "SanitizeSvgInto preserves prefix")
+		t.Equal(String.FromBytes(dst[4..dst.Len()]), domStr, "SanitizeSvgInto payload matches")
+
+		// Verify ToSafeSvgInto / ToSvgInto prefix preservation & byte parity.
+		let serBuf = List[U8].WithCapacity(512)
+		serBuf.AppendSlice("S:".Bytes())
+		let sn = domDoc.ToSafeSvgInto(serBuf)
+		t.Equal(sn, domStr.Len())
+		t.Equal(String.FromBytes(serBuf[2..serBuf.Len()]), domStr)
+		let rawBuf = List[U8].WithCapacity(512)
+		let rn = domDoc.ToSvgInto(rawBuf)
+		t.Equal(rn, domDoc.ToSvgString().Len())
+		t.Equal(String.FromBytes(rawBuf.AsSlice()), domDoc.ToSvgString())
+		i += 1
+	}
+
+	// Verify -moz-binding control-char obfuscation is rejected.
+	t.Assert(IsUnsafeAttr("style", "-M\toZ-BiNdInG:url(#x)"))
+	t.Assert(!IsUnsafeAttr("d", "M12 2L2 7l10 5 10-5-10-5z"))
+
+	// SanitizeSvgInto must roll back dst cleanly on error (wrong root, malformed XML, depth overflow).
+	let rb = List[U8].WithCapacity(32)
+	rb.AppendSlice("KEEP".Bytes())
+	match SanitizeSvgInto("<html><body/></html>".Bytes(), rb) {
+		.Ok(_) => t.Fail("non-svg root must fail")
+		.Err(e) => t.Equal(e.kind, SvgErrorKind.XmlParse)
+	}
+	t.Equal(String.FromBytes(rb.AsSlice()), "KEEP", "rollback on non-svg root")
+
+	match SanitizeSvgInto("<svg><rect".Bytes(), rb) {
+		.Ok(_) => t.Fail("malformed XML must fail")
+		.Err(e) => t.Equal(e.kind, SvgErrorKind.XmlParse)
+	}
+	t.Equal(String.FromBytes(rb.AsSlice()), "KEEP", "rollback on malformed XML")
+
+	let deep = StringBuilder.New()
+	deep.Append(#"<svg xmlns="http://www.w3.org/2000/svg">"#)
+	var d: I64 = 0
+	for d < MAX_SVG_DEPTH + 2 {
+		deep.Append("<g>")
+		d += 1
+	}
+	d = 0
+	for d < MAX_SVG_DEPTH + 2 {
+		deep.Append("</g>")
+		d += 1
+	}
+	deep.Append("</svg>")
+	match SanitizeSvgInto(deep.Build().Bytes(), rb) {
+		.Ok(_) => t.Fail("excessive depth must fail in SanitizeSvgInto")
+		.Err(e) => t.Equal(e.kind, SvgErrorKind.LimitExceeded)
+	}
+	t.Equal(String.FromBytes(rb.AsSlice()), "KEEP", "rollback on depth exceeded")
+}
+
+@Test
+fun TestSvgIntoApisAndAxisAlignedRectRasterParity(t: ^testing.Test) {
+	// ParsePathDataInto rollback & prefix preservation.
+	let cmds: List[PathCmd] = [.Close]
+	let added = match ParsePathDataInto("M 0 0 L 10 10 Z", cmds) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("ParsePathDataInto failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(added, 3)
+	t.Equal(cmds.Len(), 4)
+	match ParsePathDataInto("M 0 0 L 10", cmds) {
+		.Ok(_) => t.Fail("invalid path must fail")
+		.Err(e) => t.Equal(e.kind, SvgErrorKind.InvalidPath)
+	}
+	t.Equal(cmds.Len(), 4, "ParsePathDataInto rolls back on error")
+
+	// ParseSvgNumberListInto prefix preservation.
+	let nums: List[F64] = [99.0]
+	let nCnt = ParseSvgNumberListInto("1.25, -3.5 1e2 +0.005", nums)
+	t.Equal(nCnt, 4)
+	t.Equal(nums.Len(), 5)
+	t.Equal(nums[0], 99.0)
+	t.Equal(nums[1], 1.25)
+	t.Equal(nums[2], -3.5)
+	t.Equal(nums[3], 100.0)
+	t.Equal(nums[4], 0.005)
+
+	// RasterizeSvgIntoCanvas pixel-for-pixel parity with RasterizeSvgRgba across opaque rect, translucent rect, gradient, and rotated rect.
+	let src = """
+		<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24">
+		  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#ef4444"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient></defs>
+		  <rect x="2" y="2" width="20" height="20" fill="#0ea5e9"/>
+		  <rect x="4" y="4" width="10" height="10" fill="#ffffff" fill-opacity="0.5"/>
+		  <rect x="12" y="12" width="8" height="8" fill="url(#g)"/>
+		  <rect x="8" y="8" width="6" height="6" fill="#22c55e" transform="rotate(30, 11, 11)"/>
+		  <path d="M5 12l5 5 9-9" fill="none" stroke="#ffffff" stroke-width="2"/>
+		</svg>
+		"""
+	let doc = match ParseSvg(src, true) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let expected = match RasterizeSvgRgba(doc, 32, 32, 0x112233FFu32) {
+		.Ok(px) => px
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var canvas = draw2d.CanvasRgba.NewFilled(32, 32, 0xFFFFFFFFu32)
+	match RasterizeSvgIntoCanvas(doc, var canvas, 0x112233FFu32) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let actual = canvas.Pixels()
+	t.Equal(actual.Len(), expected.Len())
+	var pi: I64 = 0
+	for pi < expected.Len() {
+		if actual[pi] != expected[pi] {
+			t.Fail("pixel mismatch at index " + pi.ToString())
+			return
+		}
+		pi += 1
+	}
 }

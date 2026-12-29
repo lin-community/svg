@@ -1,13 +1,12 @@
 //! Fluent, XSS-safe SVG document and path builders with viewBox, transforms,
 //! gradients, groups, shapes, and escaped text primitives.
 
-fun FmtSvgNum(v: F64) -> String {
+fun AppendSvgNum(sb: StringBuilder, v: F64) {
 	let neg = v < 0.0
 	let av = if neg { -v } else { v }
 	let scaled = (av * 100.0 + 0.5) as I64
 	let whole = scaled / 100
 	let frac = scaled % 100
-	let sb = StringBuilder.WithCapacity(16)
 	if neg && scaled > 0 {
 		sb.AppendByte(b'-')
 	}
@@ -23,6 +22,11 @@ fun FmtSvgNum(v: F64) -> String {
 			sb.AppendI64(frac)
 		}
 	}
+}
+
+fun FmtSvgNum(v: F64) -> String {
+	let sb = StringBuilder.WithCapacity(16)
+	AppendSvgNum(sb, v)
 	sb.Build()
 }
 
@@ -75,118 +79,118 @@ def SvgPathBuilder {
 	pub fun MoveTo(var self, x: F64, y: F64) {
 		self.Sep()
 		self.sb.Append("M ")
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Relative `m dx dy`.
 	pub fun MoveBy(var self, dx: F64, dy: F64) {
 		self.Sep()
 		self.sb.Append("m ")
-		self.sb.Append(FmtSvgNum(dx))
+		AppendSvgNum(self.sb, dx)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(dy))
+		AppendSvgNum(self.sb, dy)
 	}
 
 	/// Absolute `L x y`.
 	pub fun LineTo(var self, x: F64, y: F64) {
 		self.Sep()
 		self.sb.Append("L ")
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Relative `l dx dy`.
 	pub fun LineBy(var self, dx: F64, dy: F64) {
 		self.Sep()
 		self.sb.Append("l ")
-		self.sb.Append(FmtSvgNum(dx))
+		AppendSvgNum(self.sb, dx)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(dy))
+		AppendSvgNum(self.sb, dy)
 	}
 
 	/// Absolute horizontal line `H x`.
 	pub fun HLineTo(var self, x: F64) {
 		self.Sep()
 		self.sb.Append("H ")
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 	}
 
 	/// Absolute vertical line `V y`.
 	pub fun VLineTo(var self, y: F64) {
 		self.Sep()
 		self.sb.Append("V ")
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Absolute cubic Bezier `C x1 y1 x2 y2 x y`.
 	pub fun CubicTo(var self, x1: F64, y1: F64, x2: F64, y2: F64, x: F64, y: F64) {
 		self.Sep()
 		self.sb.Append("C ")
-		self.sb.Append(FmtSvgNum(x1))
+		AppendSvgNum(self.sb, x1)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y1))
+		AppendSvgNum(self.sb, y1)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(x2))
+		AppendSvgNum(self.sb, x2)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y2))
+		AppendSvgNum(self.sb, y2)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Absolute smooth cubic Bezier `S x2 y2 x y`.
 	pub fun SmoothCubicTo(var self, x2: F64, y2: F64, x: F64, y: F64) {
 		self.Sep()
 		self.sb.Append("S ")
-		self.sb.Append(FmtSvgNum(x2))
+		AppendSvgNum(self.sb, x2)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y2))
+		AppendSvgNum(self.sb, y2)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Absolute quadratic Bezier `Q x1 y1 x y`.
 	pub fun QuadTo(var self, x1: F64, y1: F64, x: F64, y: F64) {
 		self.Sep()
 		self.sb.Append("Q ")
-		self.sb.Append(FmtSvgNum(x1))
+		AppendSvgNum(self.sb, x1)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y1))
+		AppendSvgNum(self.sb, y1)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Absolute smooth quadratic Bezier `T x y`.
 	pub fun SmoothQuadTo(var self, x: F64, y: F64) {
 		self.Sep()
 		self.sb.Append("T ")
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Absolute elliptical arc `A rx ry rot largeArc sweep x y`.
 	pub fun ArcTo(var self, rx: F64, ry: F64, rotDeg: F64, largeArc: Bool, sweep: Bool, x: F64, y: F64) {
 		self.Sep()
 		self.sb.Append("A ")
-		self.sb.Append(FmtSvgNum(rx))
+		AppendSvgNum(self.sb, rx)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(ry))
+		AppendSvgNum(self.sb, ry)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(rotDeg))
+		AppendSvgNum(self.sb, rotDeg)
 		self.sb.Append(if largeArc { " 1 " } else { " 0 " })
 		self.sb.Append(if sweep { "1 " } else { "0 " })
-		self.sb.Append(FmtSvgNum(x))
+		AppendSvgNum(self.sb, x)
 		self.sb.AppendByte(b' ')
-		self.sb.Append(FmtSvgNum(y))
+		AppendSvgNum(self.sb, y)
 	}
 
 	/// Closes the current subpath (`Z`).
@@ -228,15 +232,15 @@ fun SafeAttrList(attrs: List[SvgAttr]) -> List[SvgAttr] {
 }
 
 fun FormatPoints(points: List[Pt2]) -> String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(points.Len() * 10)
 	var i: I64 = 0
 	for i < points.Len() {
 		if i > 0 {
 			sb.AppendByte(b' ')
 		}
-		sb.Append(FmtSvgNum(points[i].x))
+		AppendSvgNum(sb, points[i].x)
 		sb.AppendByte(b',')
-		sb.Append(FmtSvgNum(points[i].y))
+		AppendSvgNum(sb, points[i].y)
 		i += 1
 	}
 	sb.Build()

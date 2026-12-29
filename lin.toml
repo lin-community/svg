@@ -1,6 +1,6 @@
 [package]
 name = "svg"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin SVG 1.1/Tiny DOM parser & serializer (xml), strict XSS/SSRF sanitizer, full Path d command parser (M/L/H/V/C/S/Q/T/A/Z), 2D affine transforms, linear/radial gradients, and draw2d/image RGBA/PNG rasterizer."
@@ -8,6 +8,6 @@ description_zh = "纯 Lin SVG 1.1/Tiny 解析与序列化库（复用 xml）：�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/xml" = ">=0.1.3"
+"lin-community/xml" = ">=0.1.5"
 "lin-community/draw2d" = ">=0.2.3"
 "lin-community/image" = ">=0.2.4"

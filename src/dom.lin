@@ -1,6 +1,5 @@
 //! SVG 1.1/Tiny DOM parser & serializer (built on `xml`), plus strict XSS/SSRF sanitizer.
 
-import std.strings
 import xml
 
 /// A single SVG attribute pair.
@@ -41,9 +40,9 @@ def SvgElement {
 	/// Looks up a numeric attribute value, returning `fallback` when absent or invalid.
 	pub fun GetF64Or(self, name: String, fallback: F64) -> F64 {
 		match self.GetAttr(name) {
-			.Some(v) => {
-				let nums = ParseSvgNumberList(v)
-				if nums.Len() > 0 { nums[0] } else { fallback }
+			.Some(v) => match ParseFirstSvgNumber(v) {
+				.Some(num) => num
+				.None => fallback
 			}
 			.None => fallback
 		}
@@ -62,10 +61,9 @@ pub struct SvgDocument {
 	pub gradients: Map[String, SvgGradient]
 }
 
-/// Validates that `name` is a safe XML element/attribute QName (`[A-Za-z_][A-Za-z0-9_.:-]*`).
-pub fun IsValidXmlName(name: String) -> Bool {
-	let bs = name.Bytes()
-	if bs.Len() == 0 {
+fun IsValidXmlNameSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	if n == 0 {
 		return false
 	}
 	let b0 = bs[0]
@@ -74,7 +72,7 @@ pub fun IsValidXmlName(name: String) -> Bool {
 		return false
 	}
 	var i: I64 = 1
-	for i < bs.Len() {
+	for i < n {
 		let b = bs[i]
 		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
 			b == b'_' || b == b'-' || b == b'.' || b == b':'
@@ -86,98 +84,212 @@ pub fun IsValidXmlName(name: String) -> Bool {
 	true
 }
 
+/// Validates that `name` is a safe XML element/attribute QName (`[A-Za-z_][A-Za-z0-9_.:-]*`).
+pub fun IsValidXmlName(name: String) -> Bool {
+	IsValidXmlNameSlice(name.Bytes())
+}
+
+/// Appends XML-escaped text (`&`, `<`, `>`, `"`, `'`) directly into `sb` using bulk slice copies.
+fun AppendEscapedXml(sb: StringBuilder, s: String) {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var runStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+			if i > runStart {
+				sb.Append(s[runStart..i])
+			}
+			if b == b'&' {
+				sb.Append("&amp;")
+			} else if b == b'<' {
+				sb.Append("&lt;")
+			} else if b == b'>' {
+				sb.Append("&gt;")
+			} else if b == b'"' {
+				sb.Append("&quot;")
+			} else {
+				sb.Append("&#39;")
+			}
+			i += 1
+			runStart = i
+		} else {
+			i += 1
+		}
+	}
+	if runStart < n {
+		sb.Append(s[runStart..n])
+	}
+}
+
+/// Appends XML-escaped bytes (`&`, `<`, `>`, `"`, `'`) directly into `dst` using bulk slice copies.
+fun AppendEscapedXmlBytes(dst: List[U8], bs: Slice[U8]) {
+	let n = bs.Len()
+	var runStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+			if i > runStart {
+				dst.AppendSlice(bs[runStart..i])
+			}
+			if b == b'&' {
+				dst.AppendSlice("&amp;".Bytes())
+			} else if b == b'<' {
+				dst.AppendSlice("&lt;".Bytes())
+			} else if b == b'>' {
+				dst.AppendSlice("&gt;".Bytes())
+			} else if b == b'"' {
+				dst.AppendSlice("&quot;".Bytes())
+			} else {
+				dst.AppendSlice("&#39;".Bytes())
+			}
+			i += 1
+			runStart = i
+		} else {
+			i += 1
+		}
+	}
+	if runStart < n {
+		dst.AppendSlice(bs[runStart..n])
+	}
+}
+
 /// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) for safe attribute & text output.
+/// Returns `s` directly with zero allocations when no escaping is needed.
 pub fun EscapeXml(s: String) -> String {
 	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
+	let n = bs.Len()
 	var i: I64 = 0
-	for i < bs.Len() {
+	for i < n {
 		let b = bs[i]
-		if b == b'&' {
-			sb.Append("&amp;")
-		} else if b == b'<' {
-			sb.Append("&lt;")
-		} else if b == b'>' {
-			sb.Append("&gt;")
-		} else if b == b'"' {
-			sb.Append("&quot;")
-		} else if b == b'\'' {
-			sb.Append("&#39;")
-		} else {
-			sb.AppendByte(b)
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+			let sb = StringBuilder.WithCapacity(n + 8)
+			AppendEscapedXml(sb, s)
+			return sb.Build()
 		}
 		i += 1
 	}
-	sb.Build()
+	s
 }
 
-fun LocalNameOf(qname: String) -> String {
-	let bs = qname.Bytes()
+@Inline
+fun LocalSliceOf(bs: Slice[U8]) -> Slice[U8] {
 	var lastColon: I64 = -1
 	var i: I64 = 0
-	for i < bs.Len() {
+	let n = bs.Len()
+	for i < n {
 		if bs[i] == b':' {
 			lastColon = i
 		}
 		i += 1
 	}
 	if lastColon >= 0 {
-		qname.Slice(lastColon + 1, qname.Len())
+		bs[lastColon + 1..n]
 	} else {
-		qname
+		bs
 	}
 }
 
-/// Returns `true` for SVG tags stripped by the XSS/SSRF sanitizer.
-pub fun IsForbiddenTag(tag: String) -> Bool {
-	let t = SvgAsciiLower(LocalNameOf(tag))
-	t == "script" || t == "foreignobject" || t == "iframe" || t == "object" || t == "embed" ||
-		t == "audio" || t == "video" || t == "style" || t == "image" || t == "feimage" ||
-		t == "animate" || t == "set" || t == "animatemotion" || t == "animatetransform" ||
-		t == "handler" || t == "link" || t == "meta" || t == "base"
+fun IsForbiddenTagSlice(tagBytes: Slice[U8]) -> Bool {
+	let loc = LocalSliceOf(tagBytes)
+	let len = loc.Len()
+	if len == 3 {
+		return AsciiEqIgnoreCase(loc, "set")
+	}
+	if len == 4 {
+		return AsciiEqIgnoreCase(loc, "link") || AsciiEqIgnoreCase(loc, "meta") || AsciiEqIgnoreCase(loc, "base")
+	}
+	if len == 5 {
+		return AsciiEqIgnoreCase(loc, "style") || AsciiEqIgnoreCase(loc, "image") ||
+			AsciiEqIgnoreCase(loc, "embed") || AsciiEqIgnoreCase(loc, "audio") ||
+			AsciiEqIgnoreCase(loc, "video")
+	}
+	if len == 6 {
+		return AsciiEqIgnoreCase(loc, "script") || AsciiEqIgnoreCase(loc, "iframe") || AsciiEqIgnoreCase(loc, "object")
+	}
+	if len == 7 {
+		return AsciiEqIgnoreCase(loc, "animate") || AsciiEqIgnoreCase(loc, "feimage") || AsciiEqIgnoreCase(loc, "handler")
+	}
+	if len == 13 {
+		return AsciiEqIgnoreCase(loc, "foreignobject") || AsciiEqIgnoreCase(loc, "animatemotion")
+	}
+	if len == 16 {
+		return AsciiEqIgnoreCase(loc, "animatetransform")
+	}
+	false
 }
 
-fun StripAsciiCtlAndSpace(s: String) -> String {
-	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
+/// Returns `true` for SVG tags stripped by the XSS/SSRF sanitizer (zero allocations).
+pub fun IsForbiddenTag(tag: String) -> Bool {
+	IsForbiddenTagSlice(tag.Bytes())
+}
+
+fun IsUnsafeHrefSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
 	var i: I64 = 0
-	for i < bs.Len() {
+	for i < n {
 		let b = bs[i]
 		if b > 0x20u8 && b != 0x7Fu8 {
-			sb.AppendByte(b)
+			return b != b'#'
 		}
 		i += 1
 	}
-	sb.Build()
+	false
 }
 
 /// Returns `true` if a URL attribute value contains unsafe schemes or external network hosts.
 /// Strips ASCII control characters and whitespace (`<= 0x20`, `0x7F`) before matching, and
-/// permits only empty strings or internal `#id` fragment references.
+/// permits only empty strings or internal `#id` fragment references. Zero allocations.
 pub fun IsUnsafeHref(value: String) -> Bool {
-	let normalized = SvgAsciiLower(StripAsciiCtlAndSpace(value))
-	if normalized.Len() == 0 {
-		return false
-	}
-	if normalized.StartsWith("#") {
-		return false
-	}
-	true
+	IsUnsafeHrefSlice(value.Bytes())
 }
 
-/// Returns `true` if `lowVal` (already lowercased & control-char stripped) contains any
-/// `url(...)` reference targeting anything other than an internal `#id` fragment.
-fun HasUnsafeUrlFunc(lowVal: String) -> Bool {
-	let bs = lowVal.Bytes()
-	let n = bs.Len()
+fun SliceContainsBytes(hay: Slice[U8], needle: String) -> Bool {
+	let n = hay.Len()
+	let m = needle.Len()
+	if m == 0 {
+		return true
+	}
+	if m > n {
+		return false
+	}
+	let first = needle.ByteAt(0)
+	let limit = n - m
 	var i: I64 = 0
-	for i + 4 <= n {
-		if bs[i] == b'u' && bs[i + 1] == b'r' && bs[i + 2] == b'l' && bs[i + 3] == b'(' {
-			var j = i + 4
-			for j < n && (bs[j] == b'"' || bs[j] == b'\'') {
+	for i <= limit {
+		if hay[i] == first {
+			var j: I64 = 1
+			var ok = true
+			for j < m {
+				if hay[i + j] != needle.ByteAt(j) {
+					ok = false
+					break
+				}
 				j += 1
 			}
-			if j >= n || bs[j] != b'#' {
+			if ok {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+/// Returns `true` if `norm` (already lowercased & control-char stripped) contains any
+/// `url(...)` reference targeting anything other than an internal `#id` fragment.
+fun HasUnsafeUrlFuncSlice(norm: Slice[U8]) -> Bool {
+	let n = norm.Len()
+	var i: I64 = 0
+	for i + 4 <= n {
+		if norm[i] == b'u' && norm[i + 1] == b'r' && norm[i + 2] == b'l' && norm[i + 3] == b'(' {
+			var j = i + 4
+			for j < n && (norm[j] == b'"' || norm[j] == b'\'') {
+				j += 1
+			}
+			if j >= n || norm[j] != b'#' {
 				return true
 			}
 			i = j + 1
@@ -188,30 +300,147 @@ fun HasUnsafeUrlFunc(lowVal: String) -> Bool {
 	false
 }
 
-/// Returns `true` if an attribute should be stripped by the XSS/SSRF sanitizer.
-pub fun IsUnsafeAttr(name: String, value: String) -> Bool {
-	let n = SvgAsciiLower(StripAsciiCtlAndSpace(name))
-	let local = LocalNameOf(n)
-	if n.StartsWith("on") || local.StartsWith("on") {
+fun CheckNormalizedAttrValueUnsafe(norm: Slice[U8]) -> Bool {
+	if SliceContainsBytes(norm, "javascript:") || SliceContainsBytes(norm, "vbscript:") ||
+			SliceContainsBytes(norm, "expression(") || SliceContainsBytes(norm, "data:") ||
+			SliceContainsBytes(norm, "@import") || SliceContainsBytes(norm, "behavior:") ||
+			SliceContainsBytes(norm, "-moz-binding") {
 		return true
 	}
-	if local == "href" || local == "src" || local == "action" || local == "formaction" ||
-			local == "poster" || local == "data" {
-		if IsUnsafeHref(value) {
+	HasUnsafeUrlFuncSlice(norm)
+}
+
+fun IsUnsafeAttrSlices(nameBytes: Slice[U8], valBytes: Slice[U8]) -> Bool {
+	// Normalize attribute name into a small stack buffer (ignoring <= 0x20 and 0x7F, ASCII lowercased).
+	var nameBuf: Array[U8, 64] = Array[U8, 64].Zero()
+	var nLen: I64 = 0
+	var lastColon: I64 = -1
+	var ni: I64 = 0
+	let rawNLen = nameBytes.Len()
+	for ni < rawNLen {
+		let b = nameBytes[ni]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			let lb = AsciiLowerByte(b)
+			if nLen < 64 {
+				nameBuf[nLen] = lb
+			}
+			if lb == b':' {
+				lastColon = nLen
+			}
+			nLen += 1
+		}
+		ni += 1
+	}
+	if nLen <= 64 {
+		let nSlice = nameBuf[0..nLen]
+		if nLen >= 2 && nSlice[0] == b'o' && nSlice[1] == b'n' {
 			return true
 		}
+		let loc = if lastColon >= 0 {
+			nSlice[lastColon + 1..nLen]
+		} else {
+			nSlice
+		}
+		let ll = loc.Len()
+		if ll >= 2 && loc[0] == b'o' && loc[1] == b'n' {
+			return true
+		}
+		if (ll == 4 && (AsciiEqIgnoreCase(loc, "href") || AsciiEqIgnoreCase(loc, "data"))) ||
+				(ll == 3 && AsciiEqIgnoreCase(loc, "src")) ||
+				(ll == 6 && (AsciiEqIgnoreCase(loc, "action") || AsciiEqIgnoreCase(loc, "poster"))) ||
+				(ll == 10 && AsciiEqIgnoreCase(loc, "formaction")) {
+			if IsUnsafeHrefSlice(valBytes) {
+				return true
+			}
+		}
+	} else {
+		let dynName = List[U8].WithCapacity(nLen)
+		var k: I64 = 0
+		for k < rawNLen {
+			let b = nameBytes[k]
+			if b > 0x20u8 && b != 0x7Fu8 {
+				dynName.Push(AsciiLowerByte(b))
+			}
+			k += 1
+		}
+		let nSlice = dynName.AsSlice()
+		if nSlice.Len() >= 2 && nSlice[0] == b'o' && nSlice[1] == b'n' {
+			return true
+		}
+		let loc = LocalSliceOf(nSlice)
+		if loc.Len() >= 2 && loc[0] == b'o' && loc[1] == b'n' {
+			return true
+		}
+		if AsciiEqIgnoreCase(loc, "href") || AsciiEqIgnoreCase(loc, "src") ||
+				AsciiEqIgnoreCase(loc, "action") || AsciiEqIgnoreCase(loc, "formaction") ||
+				AsciiEqIgnoreCase(loc, "poster") || AsciiEqIgnoreCase(loc, "data") {
+			if IsUnsafeHrefSlice(valBytes) {
+				return true
+			}
+		}
 	}
-	let lowVal = SvgAsciiLower(StripAsciiCtlAndSpace(value))
-	if lowVal.Contains("javascript:") || lowVal.Contains("vbscript:") ||
-			lowVal.Contains("expression(") || lowVal.Contains("data:") ||
-			lowVal.Contains("@import") || lowVal.Contains("behavior:") ||
-			lowVal.Contains("-moz-binding") {
-		return true
+
+	// Fast value pre-scan: every dangerous token requires ':', '(', '@', or both '-' and 'b'/'B' ('-moz-binding').
+	let vLen = valBytes.Len()
+	var hasTrigger = false
+	var hasDash = false
+	var hasB = false
+	var vi: I64 = 0
+	for vi < vLen {
+		let b = valBytes[vi]
+		if b == b':' || b == b'(' || b == b'@' {
+			hasTrigger = true
+			break
+		}
+		if b == b'-' {
+			hasDash = true
+			if hasB {
+				hasTrigger = true
+				break
+			}
+		} else if b == b'b' || b == b'B' {
+			hasB = true
+			if hasDash {
+				hasTrigger = true
+				break
+			}
+		}
+		vi += 1
 	}
-	if HasUnsafeUrlFunc(lowVal) {
-		return true
+	if !hasTrigger {
+		return false
 	}
-	false
+
+	// Normalize value into stack buffer for common <= 256-byte values (0 allocs).
+	if vLen <= 256 {
+		var valBuf: Array[U8, 256] = Array[U8, 256].Zero()
+		var outLen: I64 = 0
+		var j: I64 = 0
+		for j < vLen {
+			let b = valBytes[j]
+			if b > 0x20u8 && b != 0x7Fu8 {
+				valBuf[outLen] = AsciiLowerByte(b)
+				outLen += 1
+			}
+			j += 1
+		}
+		return CheckNormalizedAttrValueUnsafe(valBuf[0..outLen])
+	}
+	let dynVal = List[U8].WithCapacity(vLen)
+	var j: I64 = 0
+	for j < vLen {
+		let b = valBytes[j]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			dynVal.Push(AsciiLowerByte(b))
+		}
+		j += 1
+	}
+	CheckNormalizedAttrValueUnsafe(dynVal.AsSlice())
+}
+
+/// Returns `true` if an attribute should be stripped by the XSS/SSRF sanitizer.
+pub fun IsUnsafeAttr(name: String, value: String) -> Bool {
+	IsUnsafeAttrSlices(name.Bytes(), value.Bytes())
 }
 
 fun ConvertXmlNode(
@@ -238,27 +467,52 @@ fun ConvertXmlNode(
 		return .Ok(.None)
 	}
 	*nodeCounter = *nodeCounter + 1
-	let rawAttrs = doc.Attributes(nodeIdx)
+
+	// Walk attribute linked list directly on `xml.XmlDoc` without intermediate list allocation.
 	let attrs: List[SvgAttr] = []
-	var ai: I64 = 0
-	for ai < rawAttrs.Len() {
-		let a = rawAttrs[ai]
-		if !sanitize || !IsUnsafeAttr(a.name, a.value) {
-			attrs.Push(SvgAttr{ name: a.name; value: a.value })
+	var aIdx = node.firstAttr
+	var aGuard: I64 = 0
+	let attrLimit = doc.attributes.Len() + 1
+	for aIdx != xml.NO_ATTR && aGuard < attrLimit {
+		match doc.attributes.Get(aIdx as I64) {
+			.Some(a) => {
+				if !sanitize || !IsUnsafeAttr(a.name, a.value) {
+					attrs.Push(SvgAttr{ name: a.name; value: a.value })
+				}
+				aIdx = a.next
+			}
+			.None => {
+				aIdx = xml.NO_ATTR
+			}
 		}
-		ai += 1
+		aGuard += 1
 	}
-	let childIdxs = doc.ChildElements(nodeIdx)
+
+	// Walk child linked list directly on `xml.XmlDoc` without intermediate index list allocation.
 	let children: List[SvgElement] = []
-	var ci: I64 = 0
-	for ci < childIdxs.Len() {
-		match try ConvertXmlNode(doc, childIdxs[ci], depth + 1, nodeCounter, sanitize) {
-			.Some(ch) => children.Push(ch)
-			.None => {}
+	var hadRawChildElement = false
+	var cIdx = node.firstChild
+	var cGuard: I64 = 0
+	let nodeLimit = doc.nodes.Len() + 1
+	for cIdx != xml.NO_NODE && cGuard < nodeLimit {
+		match doc.NodeAt(cIdx) {
+			.Some(chNode) => {
+				if chNode.kind == .Element {
+					hadRawChildElement = true
+					match try ConvertXmlNode(doc, cIdx, depth + 1, nodeCounter, sanitize) {
+						.Some(ch) => children.Push(ch)
+						.None => {}
+					}
+				}
+				cIdx = chNode.nextSibling
+			}
+			.None => {
+				cIdx = xml.NO_NODE
+			}
 		}
-		ci += 1
+		cGuard += 1
 	}
-	let text = if childIdxs.Len() == 0 {
+	let text = if !hadRawChildElement {
 		doc.TextContent(nodeIdx)
 	} else {
 		""
@@ -272,27 +526,38 @@ fun ConvertXmlNode(
 }
 
 fun CollectGradients(el: SvgElement, out: Map[String, SvgGradient]) {
-	let t = SvgAsciiLower(el.tag)
-	if t == "lineargradient" || t == "radialgradient" {
+	let tb = el.tag.Bytes()
+	let isLinear = AsciiEqIgnoreCase(tb, "lineargradient")
+	let isRadial = !isLinear && AsciiEqIgnoreCase(tb, "radialgradient")
+	if isLinear || isRadial {
 		let id = el.GetAttrOr("id", "")
 		if id.Len() > 0 {
 			let stops: List[GradientStop] = []
 			var si: I64 = 0
 			for si < el.children.Len() {
 				let ch = el.children[si]
-				if SvgAsciiLower(ch.tag) == "stop" {
-					let offRaw = ch.GetAttrOr("offset", "0").Trim()
+				if AsciiEqIgnoreCase(ch.tag.Bytes(), "stop") {
+					let offRaw = ch.GetAttrOr("offset", "0")
+					let offBytes = offRaw.Bytes()
+					var lo: I64 = 0
+					var hi = offBytes.Len()
+					for lo < hi &&
+							(offBytes[lo] == b' ' || offBytes[lo] == b'\t' ||
+							offBytes[lo] == b'\n' || offBytes[lo] == b'\r') {
+						lo += 1
+					}
+					for hi > lo &&
+							(offBytes[hi - 1] == b' ' || offBytes[hi - 1] == b'\t' ||
+							offBytes[hi - 1] == b'\n' || offBytes[hi - 1] == b'\r') {
+						hi -= 1
+					}
 					var off = 0.0
-					if offRaw.EndsWith("%") {
-						let nums = ParseSvgNumberList(offRaw.Slice(0, offRaw.Len() - 1))
-						if nums.Len() > 0 {
-							off = nums[0] / 100.0
+					if hi > lo && offBytes[hi - 1] == b'%' {
+						if let .Some(v) = ParseSvgF64Slice(offBytes, lo, hi - 1) {
+							off = v / 100.0
 						}
-					} else {
-						let nums = ParseSvgNumberList(offRaw)
-						if nums.Len() > 0 {
-							off = nums[0]
-						}
+					} else if let .Some(v) = ParseSvgF64Slice(offBytes, lo, hi) {
+						off = v
 					}
 					let colStr = ch.GetAttrOr("stop-color", "#000000")
 					let col = match ParseSvgColor(colStr) {
@@ -305,7 +570,7 @@ fun CollectGradients(el: SvgElement, out: Map[String, SvgGradient]) {
 			}
 			out.Set(id, SvgGradient{
 				id: id
-				isRadial: t == "radialgradient"
+				isRadial: isRadial
 				x1: el.GetF64Or("x1", 0.0)
 				y1: el.GetF64Or("y1", 0.0)
 				x2: el.GetF64Or("x2", 1.0)
@@ -356,12 +621,12 @@ pub fun SanitizeElement(el: SvgElement) -> ?SvgElement {
 	})
 }
 
-/// Parses an SVG string via `xml.XmlDoc.ParseWith`. Set `sanitize = true` to strip
+/// Parses an SVG byte slice via `xml.ParseSliceWith`. Set `sanitize = true` to strip
 /// scripts, SMIL animation tags, event handlers, foreignObject, and unsafe/external URLs.
-pub fun ParseSvg(input: String, sanitize: Bool) -> SvgDocument ! SvgError {
+pub fun ParseSvgSlice(input: Slice[U8], sanitize: Bool) -> SvgDocument ! SvgError {
 	var limits = xml.XmlLimits.Default()
 	limits.maxDepth = MAX_SVG_DEPTH + 4
-	let xmlDoc = match xml.XmlDoc.ParseWith(input, limits) {
+	let xmlDoc = match xml.ParseSliceWith(input, limits) {
 		.Ok(d) => d
 		.Err(e) => {
 			let kind: SvgErrorKind = match e.kind {
@@ -380,7 +645,7 @@ pub fun ParseSvg(input: String, sanitize: Bool) -> SvgDocument ! SvgError {
 		.Some(el) => el
 		.None => return .Err(SvgError.New(.UnsafeContent, "SVG root element rejected"))
 	}
-	if SvgAsciiLower(rootEl.tag) != "svg" {
+	if !AsciiEqIgnoreCase(rootEl.tag.Bytes(), "svg") {
 		return .Err(SvgError.New(.XmlParse, "root element must be <svg>, got <" + rootEl.tag + ">"))
 	}
 	var vbX = 0.0
@@ -388,8 +653,8 @@ pub fun ParseSvg(input: String, sanitize: Bool) -> SvgDocument ! SvgError {
 	var vbW = 0.0
 	var vbH = 0.0
 	if let .Some(vb) = rootEl.GetAttr("viewBox") {
-		let nums = ParseSvgNumberList(vb)
-		if nums.Len() == 4 {
+		var nums: Array[F64, 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+		if ParseUpTo6NumbersSlice(vb.Bytes(), var nums) == 4 {
 			vbX = nums[0]
 			vbY = nums[1]
 			vbW = nums[2]
@@ -424,10 +689,180 @@ pub fun ParseSvg(input: String, sanitize: Bool) -> SvgDocument ! SvgError {
 	})
 }
 
+/// Parses an SVG string via `xml.ParseSliceWith`. Set `sanitize = true` to strip
+/// scripts, SMIL animation tags, event handlers, foreignObject, and unsafe/external URLs.
+pub fun ParseSvg(input: String, sanitize: Bool) -> SvgDocument ! SvgError {
+	ParseSvgSlice(input.Bytes(), sanitize)
+}
+
+fun SanitizeSvgStreamAppend(input: Slice[U8], dst: List[U8]) -> Unit ! SvgError {
+	var limits = xml.XmlLimits.Default()
+	limits.maxDepth = MAX_SVG_DEPTH + 4
+	var reader = xml.XmlSliceReader.NewWith(input, limits)
+	// Per-depth open-tag state (indexed by 1-based depth):
+	// 0 = none, 1 = waiting for '>' (no child yet), 2 = waiting for '>' (had stripped child), 3 = emitted '>'.
+	var openState: Array[U8, 72] = Array[U8, 72].Zero()
+	let pendingText = List[U8].WithCapacity(64)
+	var seenRoot = false
+	var nodeCount: I64 = 0
+	var skipDepth: I64 = 0
+	var inKeptStart = false
+
+	for {
+		let tok = match reader.Next() {
+			.Ok(t) => t
+			.Err(e) => {
+				let kind: SvgErrorKind = match e.kind {
+					.LimitExceeded => .LimitExceeded
+					_ => .XmlParse
+				}
+				return .Err(SvgError.New(kind, e.ToString()))
+			}
+		}
+		match tok.kind {
+			.Eof => break
+			.StartElement => {
+				let depth = reader.Depth()
+				if skipDepth > 0 {
+					continue
+				}
+				if depth - 1 > MAX_SVG_DEPTH {
+					return .Err(SvgError.New(.LimitExceeded, "SVG nesting exceeds MAX_SVG_DEPTH"))
+				}
+				if depth == 1 {
+					seenRoot = true
+					if !IsValidXmlNameSlice(tok.name) || IsForbiddenTagSlice(tok.name) {
+						return .Err(SvgError.New(.UnsafeContent, "SVG root element rejected"))
+					}
+					if !AsciiEqIgnoreCase(tok.name, "svg") {
+						return .Err(SvgError.New(.XmlParse, "root element must be <svg>, got <" + String.FromBytes(tok.name) + ">"))
+					}
+				} else {
+					if !IsValidXmlNameSlice(tok.name) || IsForbiddenTagSlice(tok.name) {
+						let pDepth = depth - 1
+						if pDepth < 72 && openState[pDepth] == 1u8 {
+							openState[pDepth] = 2u8
+							pendingText.Clear()
+						}
+						skipDepth = depth
+						continue
+					}
+				}
+				if nodeCount >= MAX_SVG_NODES {
+					return .Err(SvgError.New(.LimitExceeded, "SVG element count exceeds MAX_SVG_NODES"))
+				}
+				nodeCount += 1
+				if depth > 1 {
+					let pDepth = depth - 1
+					if pDepth < 72 && (openState[pDepth] == 1u8 || openState[pDepth] == 2u8) {
+						dst.Push(b'>')
+						openState[pDepth] = 3u8
+						pendingText.Clear()
+					}
+				}
+				dst.Push(b'<')
+				dst.AppendSlice(tok.name)
+				if depth < 72 {
+					openState[depth] = 1u8
+				}
+				pendingText.Clear()
+				inKeptStart = true
+			}
+			.Attribute => {
+				if inKeptStart && skipDepth == 0 {
+					if IsValidXmlNameSlice(tok.name) && !IsUnsafeAttrSlices(tok.name, tok.value) {
+						dst.Push(b' ')
+						dst.AppendSlice(tok.name)
+						dst.Push(b'=')
+						dst.Push(b'"')
+						AppendEscapedXmlBytes(dst, tok.value)
+						dst.Push(b'"')
+					}
+				}
+			}
+			.StartElementEnd => {
+				inKeptStart = false
+			}
+			.Text => {
+				if skipDepth == 0 && tok.value.Len() > 0 {
+					let depth = reader.Depth()
+					if depth > 0 && depth < 72 && openState[depth] == 1u8 {
+						pendingText.AppendSlice(tok.value)
+					}
+				}
+			}
+			.Cdata => {
+				if skipDepth == 0 && tok.value.Len() > 0 {
+					let depth = reader.Depth()
+					if depth > 0 && depth < 72 && openState[depth] == 1u8 {
+						pendingText.AppendSlice(tok.value)
+					}
+				}
+			}
+			.EndElement => {
+				let closedDepth = reader.Depth() + 1
+				if skipDepth > 0 {
+					if closedDepth == skipDepth {
+						skipDepth = 0
+					}
+					continue
+				}
+				let st = if closedDepth < 72 {
+					openState[closedDepth]
+				} else {
+					3u8
+				}
+				if closedDepth < 72 {
+					openState[closedDepth] = 0u8
+				}
+				if st == 1u8 && pendingText.Len() > 0 {
+					dst.Push(b'>')
+					AppendEscapedXmlBytes(dst, pendingText.AsSlice())
+					pendingText.Clear()
+					dst.Push(b'<')
+					dst.Push(b'/')
+					dst.AppendSlice(tok.name)
+					dst.Push(b'>')
+				} else if st == 1u8 || st == 2u8 {
+					pendingText.Clear()
+					dst.Push(b'/')
+					dst.Push(b'>')
+				} else {
+					dst.Push(b'<')
+					dst.Push(b'/')
+					dst.AppendSlice(tok.name)
+					dst.Push(b'>')
+				}
+			}
+			_ => {}
+		}
+	}
+	if !seenRoot {
+		return .Err(SvgError.New(.XmlParse, "SVG document has no root element"))
+	}
+	.Ok(.())
+}
+
+/// Streaming zero-DOM SVG sanitizer: parses and strictly sanitizes untrusted SVG bytes directly
+/// into `dst`, returning bytes appended. Leaves `dst` unchanged on error.
+pub fun SanitizeSvgInto(input: Slice[U8], dst: List[U8]) -> I64 ! SvgError {
+	let startLen = dst.Len()
+	match SanitizeSvgStreamAppend(input, dst) {
+		.Ok(_) => .Ok(dst.Len() - startLen)
+		.Err(e) => {
+			for dst.Len() > startLen {
+				_ = dst.Pop()
+			}
+			.Err(e)
+		}
+	}
+}
+
 /// Parses and strictly sanitizes untrusted SVG markup, returning sanitized XML string.
 pub fun SanitizeSvg(input: String) -> String ! SvgError {
-	let doc = try ParseSvg(input, true)
-	.Ok(doc.ToSafeSvgString())
+	let dst = List[U8].WithCapacity(input.Len())
+	_ = try SanitizeSvgStreamAppend(input.Bytes(), dst)
+	.Ok(String.FromBytes(dst.AsSlice()))
 }
 
 fun SerializeElement(el: SvgElement, sb: StringBuilder, enforceSafe: Bool) {
@@ -446,7 +881,7 @@ fun SerializeElement(el: SvgElement, sb: StringBuilder, enforceSafe: Bool) {
 			sb.AppendByte(b' ')
 			sb.Append(a.name)
 			sb.Append("=\"")
-			sb.Append(EscapeXml(a.value))
+			AppendEscapedXml(sb, a.value)
 			sb.AppendByte(b'"')
 		}
 		ai += 1
@@ -457,7 +892,7 @@ fun SerializeElement(el: SvgElement, sb: StringBuilder, enforceSafe: Bool) {
 	}
 	sb.AppendByte(b'>')
 	if el.text.Len() > 0 {
-		sb.Append(EscapeXml(el.text))
+		AppendEscapedXml(sb, el.text)
 	}
 	var ci: I64 = 0
 	for ci < el.children.Len() {
@@ -469,18 +904,71 @@ fun SerializeElement(el: SvgElement, sb: StringBuilder, enforceSafe: Bool) {
 	sb.AppendByte(b'>')
 }
 
+fun SerializeElementBytes(el: SvgElement, dst: List[U8], enforceSafe: Bool) {
+	if !IsValidXmlName(el.tag) {
+		return
+	}
+	if enforceSafe && IsForbiddenTag(el.tag) {
+		return
+	}
+	dst.Push(b'<')
+	dst.AppendSlice(el.tag.Bytes())
+	var ai: I64 = 0
+	for ai < el.attrs.Len() {
+		let a = el.attrs[ai]
+		if IsValidXmlName(a.name) && (!enforceSafe || !IsUnsafeAttr(a.name, a.value)) {
+			dst.Push(b' ')
+			dst.AppendSlice(a.name.Bytes())
+			dst.AppendSlice("=\"".Bytes())
+			AppendEscapedXmlBytes(dst, a.value.Bytes())
+			dst.Push(b'"')
+		}
+		ai += 1
+	}
+	if el.children.Len() == 0 && el.text.Len() == 0 {
+		dst.AppendSlice("/>".Bytes())
+		return
+	}
+	dst.Push(b'>')
+	if el.text.Len() > 0 {
+		AppendEscapedXmlBytes(dst, el.text.Bytes())
+	}
+	var ci: I64 = 0
+	for ci < el.children.Len() {
+		SerializeElementBytes(el.children[ci], dst, enforceSafe)
+		ci += 1
+	}
+	dst.AppendSlice("</".Bytes())
+	dst.AppendSlice(el.tag.Bytes())
+	dst.Push(b'>')
+}
+
 def SvgDocument {
 	/// Serializes this `SvgDocument` back into well-formed SVG XML with strict XML escaping.
 	pub fun ToSvgString(self) -> String {
-		let sb = StringBuilder.New()
+		let sb = StringBuilder.WithCapacity(256)
 		SerializeElement(self.root, sb, false)
 		sb.Build()
 	}
 
 	/// Serializes this `SvgDocument` with full XSS/SSRF sanitization enforced on every node and attribute.
 	pub fun ToSafeSvgString(self) -> String {
-		let sb = StringBuilder.New()
+		let sb = StringBuilder.WithCapacity(256)
 		SerializeElement(self.root, sb, true)
 		sb.Build()
+	}
+
+	/// Appends serialized SVG XML directly into `dst`, returning bytes appended.
+	pub fun ToSvgInto(self, dst: List[U8]) -> I64 {
+		let startLen = dst.Len()
+		SerializeElementBytes(self.root, dst, false)
+		dst.Len() - startLen
+	}
+
+	/// Appends XSS/SSRF-sanitized SVG XML directly into `dst`, returning bytes appended.
+	pub fun ToSafeSvgInto(self, dst: List[U8]) -> I64 {
+		let startLen = dst.Len()
+		SerializeElementBytes(self.root, dst, true)
+		dst.Len() - startLen
 	}
 }

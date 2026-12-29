@@ -42,8 +42,8 @@ deps = ["gzip"]
 [[package]]
 name = "xml"
 git = "https://github.com/lin-community/xml.git"
-requested = "version:>=0.1.3"
-rev = "2871cb056e9ce0bb644ffc31701b82d50ae7e1bf"
+requested = "version:>=0.1.5"
+rev = "9cbf5161a1192dbbfe8c95fc63d2827851778ccc"
 pkg = "lin-community/xml"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"

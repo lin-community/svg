@@ -23,6 +23,15 @@ fun TestSvgParseSanitizeXssAndSsrf(t: ^testing.Test) {
 	t.Assert(!clean.Contains("javascript:"), "javascript: href must be stripped")
 	t.Assert(!clean.Contains("<image"), "image tag must be stripped")
 	t.Assert(clean.Contains("#22d3ee"), "safe rect must be preserved")
+
+	// Defense-in-depth: embedded ASCII control chars/whitespace & unrecognized schemes.
+	t.Assert(IsUnsafeHref("java\tscript:alert(1)"), "tab-obfuscated javascript: must be rejected")
+	t.Assert(IsUnsafeHref("java\nscript:alert(1)"), "newline-obfuscated javascript: must be rejected")
+	t.Assert(IsUnsafeHref("\x01javascript:alert(1)"), "SOH-prefixed javascript: must be rejected")
+	t.Assert(IsUnsafeHref("da\tta:text/html,<script>x</script>"), "tab-obfuscated data: must be rejected")
+	t.Assert(IsUnsafeHref("ftp://evil.example/a"), "unrecognized scheme must be rejected")
+	t.Assert(!IsUnsafeHref("#grad1"), "internal fragment #grad1 must be allowed")
+	t.Assert(!IsUnsafeHref(""), "empty href must be allowed")
 }
 
 @Test

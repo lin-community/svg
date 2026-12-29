@@ -68,26 +68,37 @@ pub fun IsForbiddenTag(tag: String) -> Bool {
 		t == "audio" || t == "video" || t == "style" || t == "image"
 }
 
+fun StripAsciiCtlAndSpace(s: String) -> String {
+	let bs = s.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len())
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
 /// Returns `true` if a URL attribute value contains unsafe schemes or external network hosts.
+/// Strips ASCII control characters and whitespace (`<= 0x20`, `0x7F`) before matching, and
+/// permits only empty strings or internal `#id` fragment references.
 pub fun IsUnsafeHref(value: String) -> Bool {
-	let low = SvgAsciiLower(value).Trim()
-	if low.Len() == 0 {
+	let normalized = SvgAsciiLower(StripAsciiCtlAndSpace(value))
+	if normalized.Len() == 0 {
 		return false
 	}
-	if low.StartsWith("#") {
+	if normalized.StartsWith("#") {
 		return false
 	}
-	if low.StartsWith("javascript:") || low.StartsWith("vbscript:") ||
-			low.StartsWith("data:") || low.StartsWith("http://") || low.StartsWith("https://") ||
-			low.StartsWith("//") || low.StartsWith("file:") {
-		return true
-	}
-	false
+	true
 }
 
 /// Returns `true` if an attribute should be stripped by the XSS/SSRF sanitizer.
 pub fun IsUnsafeAttr(name: String, value: String) -> Bool {
-	let n = SvgAsciiLower(name).Trim()
+	let n = SvgAsciiLower(StripAsciiCtlAndSpace(name))
 	if n.StartsWith("on") {
 		return true
 	}
@@ -96,7 +107,7 @@ pub fun IsUnsafeAttr(name: String, value: String) -> Bool {
 			return true
 		}
 	}
-	let lowVal = SvgAsciiLower(value)
+	let lowVal = SvgAsciiLower(StripAsciiCtlAndSpace(value))
 	if lowVal.Contains("javascript:") || lowVal.Contains("vbscript:") ||
 			lowVal.Contains("expression(") || lowVal.Contains("data:text/html") {
 		return true

@@ -1,0 +1,352 @@
+//! Pure-Lin RGBA software rasterizer bridging `svg` onto `draw2d.SurfaceRgba` and `image.EncodePng`.
+
+import core.math
+import draw2d
+import image
+
+fun BlendPixel(var surf: draw2d.CanvasRgba, x: I64, y: I64, color: U32) {
+	surf.BlendPixel(x, y, color)
+}
+
+fun FillSubpaths(
+	var surf: draw2d.CanvasRgba,
+	w: I64,
+	h: I64,
+	subs: List[Subpath],
+	solidColor: U32,
+	grad: ?SvgGradient,
+) {
+	if subs.Len() == 0 {
+		return
+	}
+	var minX = w as F64
+	var maxX = 0.0
+	var minY = h as F64
+	var maxY = 0.0
+	var si: I64 = 0
+	for si < subs.Len() {
+		let pts = subs[si].pts
+		var pi: I64 = 0
+		for pi < pts.Len() {
+			let p = pts[pi]
+			if p.x < minX {
+				minX = p.x
+			}
+			if p.x > maxX {
+				maxX = p.x
+			}
+			if p.y < minY {
+				minY = p.y
+			}
+			if p.y > maxY {
+				maxY = p.y
+			}
+			pi += 1
+		}
+		si += 1
+	}
+	var yStart = minY as I64
+	var yEnd = (maxY + 1.0) as I64
+	if yStart < 0 {
+		yStart = 0
+	}
+	if yEnd > h {
+		yEnd = h
+	}
+	let spanX = if maxX - minX > 1e-6 { maxX - minX } else { 1.0 }
+	let spanY = if maxY - minY > 1e-6 { maxY - minY } else { 1.0 }
+
+	let xs: List[F64] = []
+	var y = yStart
+	for y < yEnd {
+		let scanY = y as F64 + 0.5
+		xs.Clear()
+		si = 0
+		for si < subs.Len() {
+			let pts = subs[si].pts
+			let pn = pts.Len()
+			if pn >= 3 {
+				var pi: I64 = 0
+				for pi < pn {
+					let p1 = pts[pi]
+					let p2 = pts[(pi + 1) % pn]
+					if (p1.y <= scanY && p2.y > scanY) || (p2.y <= scanY && p1.y > scanY) {
+						let ix = p1.x + (scanY - p1.y) * (p2.x - p1.x) / (p2.y - p1.y)
+						xs.Push(ix)
+					}
+					pi += 1
+				}
+			}
+			si += 1
+		}
+		var xi: I64 = 1
+		for xi < xs.Len() {
+			let cur = xs[xi]
+			var j = xi - 1
+			for j >= 0 && xs[j] > cur {
+				xs[j + 1] = xs[j]
+				j -= 1
+			}
+			xs[j + 1] = cur
+			xi += 1
+		}
+		xi = 0
+		for xi + 1 < xs.Len() {
+			var xStart = (xs[xi] + 0.5) as I64
+			var xEnd = (xs[xi + 1] + 0.5) as I64
+			if xStart < 0 {
+				xStart = 0
+			}
+			if xEnd > w {
+				xEnd = w
+			}
+			var x = xStart
+			for x < xEnd {
+				let col = match grad {
+					.Some(g) => {
+						let nx = (x as F64 - minX) / spanX
+						let ny = (y as F64 - minY) / spanY
+						let t = if g.isRadial {
+							let dx = nx - g.cx
+							let dy = ny - g.cy
+							let r = if g.r > 1e-6 { g.r } else { 0.5 }
+							math.Sqrt(dx * dx + dy * dy) / r
+						} else {
+							let gx = g.x2 - g.x1
+							let gy = g.y2 - g.y1
+							let denom = gx * gx + gy * gy
+							if denom > 1e-9 {
+								((nx - g.x1) * gx + (ny - g.y1) * gy) / denom
+							} else {
+								nx
+							}
+						}
+						g.Sample(t)
+					}
+					.None => solidColor
+				}
+				BlendPixel(var surf, x, y, col)
+				x += 1
+			}
+			xi += 2
+		}
+		y += 1
+	}
+}
+
+fun StrokeSubpaths(var surf: draw2d.CanvasRgba, subs: List[Subpath], color: U32, strokeW: F64) {
+	let thick = if strokeW < 1.0 { 1.0 } else { strokeW }
+	var si: I64 = 0
+	for si < subs.Len() {
+		let sub = subs[si]
+		let pn = sub.pts.Len()
+		if pn >= 2 {
+			var pi: I64 = 0
+			for pi < pn - 1 {
+				let p0 = sub.pts[pi]
+				let p1 = sub.pts[pi + 1]
+				surf.DrawLineAA(p0.x, p0.y, p1.x, p1.y, thick, color)
+				pi += 1
+			}
+			if sub.closed {
+				let pLast = sub.pts[pn - 1]
+				let pFirst = sub.pts[0]
+				surf.DrawLineAA(pLast.x, pLast.y, pFirst.x, pFirst.y, thick, color)
+			}
+		}
+		si += 1
+	}
+}
+
+fun ExtractGradientId(fillVal: String) -> ?String {
+	let s = fillVal.Trim()
+	if s.StartsWith("url(#") && s.EndsWith(")") {
+		return .Some(s.Slice(5, s.Len() - 1))
+	}
+	.None
+}
+
+fun BuildShapePath(el: SvgElement) -> List[PathCmd] ! SvgError {
+	let tag = SvgAsciiLower(el.tag)
+	if tag == "path" {
+		let d = el.GetAttrOr("d", "")
+		if d.Len() == 0 {
+			return .Ok([])
+		}
+		return ParsePathData(d)
+	}
+	if tag == "rect" {
+		let x = el.GetF64Or("x", 0.0)
+		let y = el.GetF64Or("y", 0.0)
+		let w = el.GetF64Or("width", 0.0)
+		let h = el.GetF64Or("height", 0.0)
+		if w <= 0.0 || h <= 0.0 {
+			return .Ok([])
+		}
+		return .Ok([.MoveTo(x, y), .LineTo(x + w, y), .LineTo(x + w, y + h), .LineTo(x, y + h), .Close])
+	}
+	if tag == "circle" {
+		let cx = el.GetF64Or("cx", 0.0)
+		let cy = el.GetF64Or("cy", 0.0)
+		let r = el.GetF64Or("r", 0.0)
+		if r <= 0.0 {
+			return .Ok([])
+		}
+		return .Ok([
+			.MoveTo(cx - r, cy),
+			.ArcTo(r, r, 0.0, true, true, cx + r, cy),
+			.ArcTo(r, r, 0.0, true, true, cx - r, cy),
+			.Close,
+		])
+	}
+	if tag == "ellipse" {
+		let cx = el.GetF64Or("cx", 0.0)
+		let cy = el.GetF64Or("cy", 0.0)
+		let rx = el.GetF64Or("rx", 0.0)
+		let ry = el.GetF64Or("ry", 0.0)
+		if rx <= 0.0 || ry <= 0.0 {
+			return .Ok([])
+		}
+		return .Ok([
+			.MoveTo(cx - rx, cy),
+			.ArcTo(rx, ry, 0.0, true, true, cx + rx, cy),
+			.ArcTo(rx, ry, 0.0, true, true, cx - rx, cy),
+			.Close,
+		])
+	}
+	if tag == "line" {
+		let x1 = el.GetF64Or("x1", 0.0)
+		let y1 = el.GetF64Or("y1", 0.0)
+		let x2 = el.GetF64Or("x2", 0.0)
+		let y2 = el.GetF64Or("y2", 0.0)
+		return .Ok([.MoveTo(x1, y1), .LineTo(x2, y2)])
+	}
+	if tag == "polyline" || tag == "polygon" {
+		let nums = ParseSvgNumberList(el.GetAttrOr("points", ""))
+		let cmds: List[PathCmd] = []
+		var i: I64 = 0
+		for i + 1 < nums.Len() {
+			if i == 0 {
+				cmds.Push(.MoveTo(nums[i], nums[i + 1]))
+			} else {
+				cmds.Push(.LineTo(nums[i], nums[i + 1]))
+			}
+			i += 2
+		}
+		if tag == "polygon" && cmds.Len() >= 2 {
+			cmds.Push(.Close)
+		}
+		return .Ok(cmds)
+	}
+	.Ok([])
+}
+
+fun RenderNode(
+	el: SvgElement,
+	doc: SvgDocument,
+	parentMat: Affine2D,
+	inheritedFill: String,
+	inheritedStroke: String,
+	inheritedStrokeW: F64,
+	var surf: draw2d.CanvasRgba,
+	w: I64,
+	h: I64,
+) -> Unit ! SvgError {
+	let tag = SvgAsciiLower(el.tag)
+	if tag == "defs" || tag == "lineargradient" || tag == "radialgradient" || tag == "stop" ||
+			tag == "title" || tag == "desc" {
+		return .Ok(.())
+	}
+	let localMat = match el.GetAttr("transform") {
+		.Some(tStr) => try ParseTransform(tStr)
+		.None => Affine2D.Identity()
+	}
+	let mat = parentMat.Mul(localMat)
+	let fillStr = el.GetAttrOr("fill", inheritedFill)
+	let strokeStr = el.GetAttrOr("stroke", inheritedStroke)
+	let strokeW = el.GetF64Or("stroke-width", inheritedStrokeW)
+
+	let cmds = try BuildShapePath(el)
+	if cmds.Len() > 0 {
+		let subs = FlattenPath(cmds, mat)
+		match ExtractGradientId(fillStr) {
+			.Some(gid) => {
+				if let .Some(g) = doc.gradients.Get(gid) {
+					FillSubpaths(var surf, w, h, subs, 0u32, .Some(g))
+				}
+			}
+			.None => {
+				if let .Some(fillCol) = try ParseSvgColor(fillStr) {
+					FillSubpaths(var surf, w, h, subs, fillCol, .None)
+				}
+			}
+		}
+		if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
+			let scaleApprox = (math.Sqrt(mat.a * mat.a + mat.b * mat.b) + math.Sqrt(mat.c * mat.c + mat.d * mat.d)) * 0.5
+			StrokeSubpaths(var surf, subs, strokeCol, strokeW * scaleApprox)
+		}
+	}
+	var ci: I64 = 0
+	for ci < el.children.Len() {
+		try RenderNode(el.children[ci], doc, mat, fillStr, strokeStr, strokeW, var surf, w, h)
+		ci += 1
+	}
+	.Ok(.())
+}
+
+/// Rasterizes an `SvgDocument` into a packed `U32` (`0xRRGGBBAA`) pixel buffer of size `width x height`.
+pub fun RasterizeSvgRgba(doc: SvgDocument, width: I64, height: I64, bgColor: U32) -> List[U32] ! SvgError {
+	if width <= 0 || height <= 0 || width > MAX_RASTER_DIM || height > MAX_RASTER_DIM {
+		return .Err(SvgError.New(.InvalidDimension, "raster dimensions out of range"))
+	}
+	var surf = draw2d.CanvasRgba.NewFilled(width, height, bgColor)
+	let sx = width as F64 / (if doc.viewBoxW > 0.0 {
+		doc.viewBoxW
+	} else {
+		1.0
+	})
+	let sy = height as F64 / (if doc.viewBoxH > 0.0 {
+		doc.viewBoxH
+	} else {
+		1.0
+	})
+	let baseMat = Affine2D.Scale(sx, sy).Mul(Affine2D.Translate(-doc.viewBoxX, -doc.viewBoxY))
+	let initFill = doc.root.GetAttrOr("fill", "#000000")
+	let initStroke = doc.root.GetAttrOr("stroke", "none")
+	let initStrokeW = doc.root.GetF64Or("stroke-width", 1.0)
+	var ci: I64 = 0
+	for ci < doc.root.children.Len() {
+		try RenderNode(doc.root.children[ci], doc, baseMat, initFill, initStroke, initStrokeW, var surf, width, height)
+		ci += 1
+	}
+	.Ok(surf.Pixels())
+}
+
+/// Renders SVG markup directly to an `image.Image` RGBA8888 bitmap.
+pub fun RenderSvgToImage(svgXml: String, width: I64, height: I64, bgColor: U32) -> image.Image ! SvgError {
+	let doc = try ParseSvg(svgXml, true)
+	let pixels = try RasterizeSvgRgba(doc, width, height, bgColor)
+	let rgba = List[U8].WithCapacity(width * height * 4)
+	var i: I64 = 0
+	for i < pixels.Len() {
+		let p = pixels[i]
+		rgba.Push(((p >> 24u32) & 0xFFu32) as U8)
+		rgba.Push(((p >> 16u32) & 0xFFu32) as U8)
+		rgba.Push(((p >> 8u32) & 0xFFu32) as U8)
+		rgba.Push((p & 0xFFu32) as U8)
+		i += 1
+	}
+	match image.Image.FromPixels(width, height, rgba) {
+		.Ok(img) => .Ok(img)
+		.Err(e) => .Err(SvgError.New(.InvalidDimension, e))
+	}
+}
+
+/// Renders SVG markup directly to PNG bytes via `image.EncodePng`.
+pub fun RenderSvgToPng(svgXml: String, width: I64, height: I64, bgColor: U32) -> List[U8] ! SvgError {
+	let img = try RenderSvgToImage(svgXml, width, height, bgColor)
+	match image.EncodePng(img) {
+		.Ok(bytes) => .Ok(bytes)
+		.Err(e) => .Err(SvgError.New(.InvalidDimension, e))
+	}
+}

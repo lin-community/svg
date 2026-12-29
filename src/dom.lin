@@ -1,0 +1,332 @@
+//! SVG 1.1/Tiny DOM parser & serializer (built on `xml`), plus strict XSS/SSRF sanitizer.
+
+import std.strings
+import xml
+
+/// A single SVG attribute pair.
+pub struct SvgAttr {
+	pub name: String
+	pub value: String
+}
+
+/// An SVG DOM element node.
+pub struct SvgElement {
+	pub tag: String
+	pub attrs: List[SvgAttr]
+	pub children: List[SvgElement]
+}
+
+def SvgElement {
+	/// Looks up an attribute by exact name.
+	pub fun GetAttr(self, name: String) -> ?String {
+		var i: I64 = 0
+		for i < self.attrs.Len() {
+			if self.attrs[i].name == name {
+				return .Some(self.attrs[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Looks up an attribute by name, returning `fallback` when absent.
+	pub fun GetAttrOr(self, name: String, fallback: String) -> String {
+		match self.GetAttr(name) {
+			.Some(v) => v
+			.None => fallback
+		}
+	}
+
+	/// Looks up a numeric attribute value, returning `fallback` when absent or invalid.
+	pub fun GetF64Or(self, name: String, fallback: F64) -> F64 {
+		match self.GetAttr(name) {
+			.Some(v) => {
+				let nums = ParseSvgNumberList(v)
+				if nums.Len() > 0 { nums[0] } else { fallback }
+			}
+			.None => fallback
+		}
+	}
+}
+
+/// Parsed SVG document root with resolved viewport metadata.
+pub struct SvgDocument {
+	pub width: F64
+	pub height: F64
+	pub viewBoxX: F64
+	pub viewBoxY: F64
+	pub viewBoxW: F64
+	pub viewBoxH: F64
+	pub root: SvgElement
+	pub gradients: Map[String, SvgGradient]
+}
+
+/// Returns `true` for SVG tags stripped by the XSS/SSRF sanitizer.
+pub fun IsForbiddenTag(tag: String) -> Bool {
+	let t = SvgAsciiLower(tag)
+	t == "script" || t == "foreignobject" || t == "iframe" || t == "object" || t == "embed" ||
+		t == "audio" || t == "video" || t == "style" || t == "image"
+}
+
+/// Returns `true` if a URL attribute value contains unsafe schemes or external network hosts.
+pub fun IsUnsafeHref(value: String) -> Bool {
+	let low = SvgAsciiLower(value).Trim()
+	if low.Len() == 0 {
+		return false
+	}
+	if low.StartsWith("#") {
+		return false
+	}
+	if low.StartsWith("javascript:") || low.StartsWith("vbscript:") ||
+			low.StartsWith("data:") || low.StartsWith("http://") || low.StartsWith("https://") ||
+			low.StartsWith("//") || low.StartsWith("file:") {
+		return true
+	}
+	false
+}
+
+/// Returns `true` if an attribute should be stripped by the XSS/SSRF sanitizer.
+pub fun IsUnsafeAttr(name: String, value: String) -> Bool {
+	let n = SvgAsciiLower(name).Trim()
+	if n.StartsWith("on") {
+		return true
+	}
+	if n == "href" || n == "xlink:href" || n == "src" {
+		if IsUnsafeHref(value) {
+			return true
+		}
+	}
+	let lowVal = SvgAsciiLower(value)
+	if lowVal.Contains("javascript:") || lowVal.Contains("vbscript:") ||
+			lowVal.Contains("expression(") || lowVal.Contains("data:text/html") {
+		return true
+	}
+	false
+}
+
+fun ConvertXmlNode(
+	doc: xml.XmlDoc,
+	nodeIdx: I32,
+	depth: I64,
+	nodeCounter: ^I64,
+	sanitize: Bool,
+) -> ?SvgElement ! SvgError {
+	if depth > MAX_SVG_DEPTH {
+		return .Err(SvgError.New(.LimitExceeded, "SVG nesting exceeds MAX_SVG_DEPTH"))
+	}
+	if *nodeCounter >= MAX_SVG_NODES {
+		return .Err(SvgError.New(.LimitExceeded, "SVG element count exceeds MAX_SVG_NODES"))
+	}
+	let node = match doc.NodeAt(nodeIdx) {
+		.Some(n) => n
+		.None => return .Ok(.None)
+	}
+	if node.kind != .Element {
+		return .Ok(.None)
+	}
+	if sanitize && IsForbiddenTag(node.name) {
+		return .Ok(.None)
+	}
+	*nodeCounter = *nodeCounter + 1
+	let rawAttrs = doc.Attributes(nodeIdx)
+	let attrs: List[SvgAttr] = []
+	var ai: I64 = 0
+	for ai < rawAttrs.Len() {
+		let a = rawAttrs[ai]
+		if !sanitize || !IsUnsafeAttr(a.name, a.value) {
+			attrs.Push(SvgAttr{ name: a.name; value: a.value })
+		}
+		ai += 1
+	}
+	let childIdxs = doc.ChildElements(nodeIdx)
+	let children: List[SvgElement] = []
+	var ci: I64 = 0
+	for ci < childIdxs.Len() {
+		match try ConvertXmlNode(doc, childIdxs[ci], depth + 1, nodeCounter, sanitize) {
+			.Some(ch) => children.Push(ch)
+			.None => {}
+		}
+		ci += 1
+	}
+	.Ok(.Some(SvgElement{ tag: node.name; attrs: attrs; children: children }))
+}
+
+fun CollectGradients(el: SvgElement, out: Map[String, SvgGradient]) {
+	let t = SvgAsciiLower(el.tag)
+	if t == "lineargradient" || t == "radialgradient" {
+		let id = el.GetAttrOr("id", "")
+		if id.Len() > 0 {
+			let stops: List[GradientStop] = []
+			var si: I64 = 0
+			for si < el.children.Len() {
+				let ch = el.children[si]
+				if SvgAsciiLower(ch.tag) == "stop" {
+					let offRaw = ch.GetAttrOr("offset", "0").Trim()
+					var off = 0.0
+					if offRaw.EndsWith("%") {
+						let nums = ParseSvgNumberList(offRaw.Slice(0, offRaw.Len() - 1))
+						if nums.Len() > 0 {
+							off = nums[0] / 100.0
+						}
+					} else {
+						let nums = ParseSvgNumberList(offRaw)
+						if nums.Len() > 0 {
+							off = nums[0]
+						}
+					}
+					let colStr = ch.GetAttrOr("stop-color", "#000000")
+					let col = match ParseSvgColor(colStr) {
+						.Ok(.Some(c)) => c
+						_ => PackRgba(0u8, 0u8, 0u8, 255u8)
+					}
+					stops.Push(GradientStop{ offset: off; color: col })
+				}
+				si += 1
+			}
+			out.Set(id, SvgGradient{
+				id: id
+				isRadial: t == "radialgradient"
+				x1: el.GetF64Or("x1", 0.0)
+				y1: el.GetF64Or("y1", 0.0)
+				x2: el.GetF64Or("x2", 1.0)
+				y2: el.GetF64Or("y2", 0.0)
+				cx: el.GetF64Or("cx", 0.5)
+				cy: el.GetF64Or("cy", 0.5)
+				r: el.GetF64Or("r", 0.5)
+				stops: stops
+			})
+		}
+		return
+	}
+	var i: I64 = 0
+	for i < el.children.Len() {
+		CollectGradients(el.children[i], out)
+		i += 1
+	}
+}
+
+/// Parses an SVG string via `xml.XmlDoc.ParseWith`. Set `sanitize = true` to strip
+/// scripts, event handlers, foreignObject, and unsafe/external hrefs during parsing.
+pub fun ParseSvg(input: String, sanitize: Bool) -> SvgDocument ! SvgError {
+	var limits = xml.XmlLimits.Default()
+	limits.maxDepth = MAX_SVG_DEPTH + 4
+	let xmlDoc = match xml.XmlDoc.ParseWith(input, limits) {
+		.Ok(d) => d
+		.Err(e) => return .Err(SvgError.New(.XmlParse, e.ToString()))
+	}
+	let rootIdx = xmlDoc.RootIndex()
+	if rootIdx < 0 {
+		return .Err(SvgError.New(.XmlParse, "SVG document has no root element"))
+	}
+	let counter = box 0
+	let rootEl = match try ConvertXmlNode(xmlDoc, rootIdx, 0, counter, sanitize) {
+		.Some(el) => el
+		.None => return .Err(SvgError.New(.UnsafeContent, "SVG root element rejected"))
+	}
+	if SvgAsciiLower(rootEl.tag) != "svg" {
+		return .Err(SvgError.New(.XmlParse, "root element must be <svg>, got <" + rootEl.tag + ">"))
+	}
+	var vbX = 0.0
+	var vbY = 0.0
+	var vbW = 0.0
+	var vbH = 0.0
+	if let .Some(vb) = rootEl.GetAttr("viewBox") {
+		let nums = ParseSvgNumberList(vb)
+		if nums.Len() == 4 {
+			vbX = nums[0]
+			vbY = nums[1]
+			vbW = nums[2]
+			vbH = nums[3]
+		}
+	}
+	var w = rootEl.GetF64Or("width", if vbW > 0.0 { vbW } else { 24.0 })
+	var h = rootEl.GetF64Or("height", if vbH > 0.0 { vbH } else { 24.0 })
+	if w <= 0.0 {
+		w = 24.0
+	}
+	if h <= 0.0 {
+		h = 24.0
+	}
+	if vbW <= 0.0 {
+		vbW = w
+	}
+	if vbH <= 0.0 {
+		vbH = h
+	}
+	let grads: Map[String, SvgGradient] = [:]
+	CollectGradients(rootEl, grads)
+	.Ok(SvgDocument{
+		width: w
+		height: h
+		viewBoxX: vbX
+		viewBoxY: vbY
+		viewBoxW: vbW
+		viewBoxH: vbH
+		root: rootEl
+		gradients: grads
+	})
+}
+
+/// Parses and strictly sanitizes untrusted SVG markup, returning sanitized XML string.
+pub fun SanitizeSvg(input: String) -> String ! SvgError {
+	let doc = try ParseSvg(input, true)
+	.Ok(doc.ToSvgString())
+}
+
+fun EscapeXmlAttr(s: String) -> String {
+	let bs = s.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len())
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'&' {
+			sb.Append("&amp;")
+		} else if b == b'<' {
+			sb.Append("&lt;")
+		} else if b == b'>' {
+			sb.Append("&gt;")
+		} else if b == b'"' {
+			sb.Append("&quot;")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun SerializeElement(el: SvgElement, sb: StringBuilder) {
+	sb.AppendByte(b'<')
+	sb.Append(el.tag)
+	var ai: I64 = 0
+	for ai < el.attrs.Len() {
+		sb.AppendByte(b' ')
+		sb.Append(el.attrs[ai].name)
+		sb.Append("=\"")
+		sb.Append(EscapeXmlAttr(el.attrs[ai].value))
+		sb.AppendByte(b'"')
+		ai += 1
+	}
+	if el.children.Len() == 0 {
+		sb.Append("/>")
+		return
+	}
+	sb.AppendByte(b'>')
+	var ci: I64 = 0
+	for ci < el.children.Len() {
+		SerializeElement(el.children[ci], sb)
+		ci += 1
+	}
+	sb.Append("</")
+	sb.Append(el.tag)
+	sb.AppendByte(b'>')
+}
+
+def SvgDocument {
+	/// Serializes this `SvgDocument` back into well-formed SVG XML.
+	pub fun ToSvgString(self) -> String {
+		let sb = StringBuilder.New()
+		SerializeElement(self.root, sb)
+		sb.Build()
+	}
+}

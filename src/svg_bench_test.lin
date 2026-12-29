@@ -1,0 +1,33 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSvgParseAndSanitize(b: ^testing.Bench) {
+	let src = """
+		<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" fill="none" stroke="#22d3ee" stroke-width="2"/></svg>
+		"""
+	b.Iter { =>
+		match SanitizeSvg(src) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSvgRasterize32x32(b: ^testing.Bench) {
+	let src = """
+		<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" fill="#0ea5e9"/><path d="M5 12l5 5 9-9" fill="none" stroke="#ffffff" stroke-width="2"/></svg>
+		"""
+	let doc = match ParseSvg(src, true) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	b.Iter { =>
+		match RasterizeSvgRgba(doc, 32, 32, 0u32) {
+			.Ok(px) => b.Keep(px.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}

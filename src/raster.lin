@@ -183,6 +183,31 @@ fun BuildShapePath(el: SvgElement) -> List[PathCmd] ! SvgError {
 		if w <= 0.0 || h <= 0.0 {
 			return .Ok([])
 		}
+		var rx = el.GetF64Or("rx", 0.0)
+		var ry = el.GetF64Or("ry", rx)
+		if rx <= 0.0 && ry > 0.0 {
+			rx = ry
+		}
+		if rx > w * 0.5 {
+			rx = w * 0.5
+		}
+		if ry > h * 0.5 {
+			ry = h * 0.5
+		}
+		if rx > 0.0 && ry > 0.0 {
+			return .Ok([
+				.MoveTo(x + rx, y),
+				.LineTo(x + w - rx, y),
+				.ArcTo(rx, ry, 0.0, false, true, x + w, y + ry),
+				.LineTo(x + w, y + h - ry),
+				.ArcTo(rx, ry, 0.0, false, true, x + w - rx, y + h),
+				.LineTo(x + rx, y + h),
+				.ArcTo(rx, ry, 0.0, false, true, x, y + h - ry),
+				.LineTo(x, y + ry),
+				.ArcTo(rx, ry, 0.0, false, true, x + rx, y),
+				.Close,
+			])
+		}
 		return .Ok([.MoveTo(x, y), .LineTo(x + w, y), .LineTo(x + w, y + h), .LineTo(x, y + h), .Close])
 	}
 	if tag == "circle" {
@@ -241,6 +266,15 @@ fun BuildShapePath(el: SvgElement) -> List[PathCmd] ! SvgError {
 	.Ok([])
 }
 
+fun ScaleColorAlpha(c: U32, factor: F64) -> U32 {
+	if factor >= 0.999 {
+		return c
+	}
+	let f = if factor <= 0.0 { 0.0 } else { factor }
+	let a = ((c & 0xFFu32) as F64 * f + 0.5) as U32
+	(c & 0xFFFFFF00u32) | (if a > 255u32 { 255u32 } else { a })
+}
+
 fun RenderNode(
 	el: SvgElement,
 	doc: SvgDocument,
@@ -248,6 +282,7 @@ fun RenderNode(
 	inheritedFill: String,
 	inheritedStroke: String,
 	inheritedStrokeW: F64,
+	inheritedOpacity: F64,
 	var surf: draw2d.CanvasRgba,
 	w: I64,
 	h: I64,
@@ -265,6 +300,16 @@ fun RenderNode(
 	let fillStr = el.GetAttrOr("fill", inheritedFill)
 	let strokeStr = el.GetAttrOr("stroke", inheritedStroke)
 	let strokeW = el.GetF64Or("stroke-width", inheritedStrokeW)
+	let localOp = el.GetF64Or("opacity", 1.0)
+	let effOp = inheritedOpacity * (if localOp < 0.0 {
+		0.0
+	} else if localOp > 1.0 {
+		1.0
+	} else {
+		localOp
+	})
+	let fillOp = effOp * el.GetF64Or("fill-opacity", 1.0)
+	let strokeOp = effOp * el.GetF64Or("stroke-opacity", 1.0)
 
 	let cmds = try BuildShapePath(el)
 	if cmds.Len() > 0 {
@@ -277,18 +322,18 @@ fun RenderNode(
 			}
 			.None => {
 				if let .Some(fillCol) = try ParseSvgColor(fillStr) {
-					FillSubpaths(var surf, w, h, subs, fillCol, .None)
+					FillSubpaths(var surf, w, h, subs, ScaleColorAlpha(fillCol, fillOp), .None)
 				}
 			}
 		}
 		if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
 			let scaleApprox = (math.Sqrt(mat.a * mat.a + mat.b * mat.b) + math.Sqrt(mat.c * mat.c + mat.d * mat.d)) * 0.5
-			StrokeSubpaths(var surf, subs, strokeCol, strokeW * scaleApprox)
+			StrokeSubpaths(var surf, subs, ScaleColorAlpha(strokeCol, strokeOp), strokeW * scaleApprox)
 		}
 	}
 	var ci: I64 = 0
 	for ci < el.children.Len() {
-		try RenderNode(el.children[ci], doc, mat, fillStr, strokeStr, strokeW, var surf, w, h)
+		try RenderNode(el.children[ci], doc, mat, fillStr, strokeStr, strokeW, effOp, var surf, w, h)
 		ci += 1
 	}
 	.Ok(.())
@@ -314,9 +359,21 @@ pub fun RasterizeSvgRgba(doc: SvgDocument, width: I64, height: I64, bgColor: U32
 	let initFill = doc.root.GetAttrOr("fill", "#000000")
 	let initStroke = doc.root.GetAttrOr("stroke", "none")
 	let initStrokeW = doc.root.GetF64Or("stroke-width", 1.0)
+	let initOp = doc.root.GetF64Or("opacity", 1.0)
 	var ci: I64 = 0
 	for ci < doc.root.children.Len() {
-		try RenderNode(doc.root.children[ci], doc, baseMat, initFill, initStroke, initStrokeW, var surf, width, height)
+		try RenderNode(
+			doc.root.children[ci],
+			doc,
+			baseMat,
+			initFill,
+			initStroke,
+			initStrokeW,
+			initOp,
+			var surf,
+			width,
+			height,
+		)
 		ci += 1
 	}
 	.Ok(surf.Pixels())

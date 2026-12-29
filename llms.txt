@@ -1,0 +1,102 @@
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `svg`
+Fluent, XSS-safe SVG document and path builders with viewBox, transforms,
+- `pub struct SvgPathBuilder { /* private fields */ }` — Fluent SVG Path `d` attribute builder emitting clean deterministic command strings.
+- `pub fun SvgPathBuilder.New() -> SvgPathBuilder` — Starts an empty path builder.
+- `pub fun SvgPathBuilder.MoveTo(var self, x: F64, y: F64)` — Absolute `M x y`.
+- `pub fun SvgPathBuilder.MoveBy(var self, dx: F64, dy: F64)` — Relative `m dx dy`.
+- `pub fun SvgPathBuilder.LineTo(var self, x: F64, y: F64)` — Absolute `L x y`.
+- `pub fun SvgPathBuilder.LineBy(var self, dx: F64, dy: F64)` — Relative `l dx dy`.
+- `pub fun SvgPathBuilder.HLineTo(var self, x: F64)` — Absolute horizontal line `H x`.
+- `pub fun SvgPathBuilder.VLineTo(var self, y: F64)` — Absolute vertical line `V y`.
+- `pub fun SvgPathBuilder.CubicTo(var self, x1: F64, y1: F64, x2: F64, y2: F64, x: F64, y: F64)` — Absolute cubic Bezier `C x1 y1 x2 y2 x y`.
+- `pub fun SvgPathBuilder.SmoothCubicTo(var self, x2: F64, y2: F64, x: F64, y: F64)` — Absolute smooth cubic Bezier `S x2 y2 x y`.
+- `pub fun SvgPathBuilder.QuadTo(var self, x1: F64, y1: F64, x: F64, y: F64)` — Absolute quadratic Bezier `Q x1 y1 x y`.
+- `pub fun SvgPathBuilder.SmoothQuadTo(var self, x: F64, y: F64)` — Absolute smooth quadratic Bezier `T x y`.
+- `pub fun SvgPathBuilder.ArcTo(var self, rx: F64, ry: F64, rotDeg: F64, largeArc: Bool, sweep: Bool, x: F64, y: F64)` — Absolute elliptical arc `A rx ry rot largeArc sweep x y`.
+- `pub fun SvgPathBuilder.Close(var self)` — Closes the current subpath (`Z`).
+- `pub fun SvgPathBuilder.Build(self) -> String` — Returns the assembled SVG path `d` string.
+- `pub struct SvgBuilder { /* private fields */ }` — Fluent, XSS-safe SVG document builder with viewBox, gradients, groups, shapes, and escaped text.
+- `pub fun SvgBuilder.New(width: F64, height: F64) -> SvgBuilder` — Starts a new SVG document builder with `width x height` viewport.
+- `pub fun SvgBuilder.WithViewBox(var self, x: F64, y: F64, w: F64, h: F64)` — Configures an explicit `viewBox="x y w h"`.
+- `pub fun SvgBuilder.Title(var self, title: String)` — Appends an XML-escaped `<title>` accessibility element.
+- `pub fun SvgBuilder.Desc(var self, desc: String)` — Appends an XML-escaped `<desc>` accessibility element.
+- `pub fun SvgBuilder.AddLinearGradient(var self, id: String, x1: F64, y1: F64, x2: F64, y2: F64, stops: List[GradientStop])` — Registers a `<linearGradient>` inside `<defs>`.
+- `pub fun SvgBuilder.AddRadialGradient(var self, id: String, cx: F64, cy: F64, r: F64, stops: List[GradientStop])` — Registers a `<radialGradient>` inside `<defs>`.
+- `pub fun SvgBuilder.BeginGroup(var self, id: String, transform: String, fill: String, stroke: String)` — Opens a nested `<g>` container; close with `EndGroup()`.
+- `pub fun SvgBuilder.EndGroup(var self)` — Closes the innermost open `<g>` container and attaches it to its parent.
+- `pub fun SvgBuilder.Rect(var self, x: F64, y: F64, w: F64, h: F64, rx: F64, fill: String, stroke: String, strokeWidth: F64)` — Appends a `<rect>` primitive (with optional corner radius `rx`).
+- `pub fun SvgBuilder.Circle(var self, cx: F64, cy: F64, r: F64, fill: String, stroke: String, strokeWidth: F64)` — Appends a `<circle>` primitive.
+- `pub fun SvgBuilder.Ellipse(var self, cx: F64, cy: F64, rx: F64, ry: F64, fill: String, stroke: String, strokeWidth: F64)` — Appends an `<ellipse>` primitive.
+- `pub fun SvgBuilder.Line(var self, x1: F64, y1: F64, x2: F64, y2: F64, stroke: String, strokeWidth: F64)` — Appends a `<line>` primitive.
+- `pub fun SvgBuilder.Polyline(var self, points: List[Pt2], stroke: String, strokeWidth: F64)` — Appends a `<polyline>` primitive.
+- `pub fun SvgBuilder.Polygon(var self, points: List[Pt2], fill: String, stroke: String, strokeWidth: F64)` — Appends a `<polygon>` primitive.
+- `pub fun SvgBuilder.Path(var self, d: String, fill: String, stroke: String, strokeWidth: F64)` — Appends a `<path>` primitive from SVG `d` path commands.
+- `pub fun SvgBuilder.Text(var self, x: F64, y: F64, content: String, fontSize: F64, fill: String, anchor: String)` — Appends an XML-escaped `<text>` primitive.
+- `pub fun SvgBuilder.AddSafeElement(var self, tag: String, attrs: List[SvgAttr], text: String) -> Result[Unit,SvgError]` — Strictly validates and appends a custom SVG element. Fails closed (`UnsafeContent`) on
+- `pub fun SvgBuilder.BuildDocument(var self) -> Result[SvgDocument,SvgError]` — Finalizes any unclosed groups and returns the built `SvgDocument`.
+- `pub fun SvgBuilder.BuildString(var self) -> Result[String,SvgError]` — Finalizes and serializes this builder into a strictly XSS-safe SVG XML string.
+- `pub struct SvgAttr { pub name: String pub value: String }` — A single SVG attribute pair.
+- `pub struct SvgElement { pub tag: String pub attrs: List[SvgAttr] pub children: List[SvgElement] pub text: String }` — An SVG DOM element node.
+- `pub fun SvgElement.GetAttr(self, name: String) -> Option[String]` — Looks up an attribute by exact name.
+- `pub fun SvgElement.GetAttrOr(self, name: String, fallback: String) -> String` — Looks up an attribute by name, returning `fallback` when absent.
+- `pub fun SvgElement.GetF64Or(self, name: String, fallback: F64) -> F64` — Looks up a numeric attribute value, returning `fallback` when absent or invalid.
+- `pub struct SvgDocument { pub width: F64 pub height: F64 pub viewBoxX: F64 pub viewBoxY: F64 pub viewBoxW: F64 pub viewBoxH: F64 pub root: SvgElement pub gradients: Map[String,SvgGradient] }` — Parsed SVG document root with resolved viewport metadata.
+- `pub fun IsValidXmlName(name: String) -> Bool` — Validates that `name` is a safe XML element/attribute QName (`[A-Za-z_][A-Za-z0-9_.:-]*`).
+- `pub fun EscapeXml(s: String) -> String` — Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) for safe attribute & text output.
+- `pub fun IsForbiddenTag(tag: String) -> Bool` — Returns `true` for SVG tags stripped by the XSS/SSRF sanitizer.
+- `pub fun IsUnsafeHref(value: String) -> Bool` — Returns `true` if a URL attribute value contains unsafe schemes or external network hosts.
+- `pub fun IsUnsafeAttr(name: String, value: String) -> Bool` — Returns `true` if an attribute should be stripped by the XSS/SSRF sanitizer.
+- `pub fun SanitizeElement(el: SvgElement) -> Option[SvgElement]` — Recursively sanitizes an in-memory `SvgElement` tree, stripping forbidden tags, invalid
+- `pub fun ParseSvg(input: String, sanitize: Bool) -> Result[SvgDocument,SvgError]` — Parses an SVG string via `xml.XmlDoc.ParseWith`. Set `sanitize = true` to strip
+- `pub fun SanitizeSvg(input: String) -> Result[String,SvgError]` — Parses and strictly sanitizes untrusted SVG markup, returning sanitized XML string.
+- `pub fun SvgDocument.ToSvgString(self) -> String` — Serializes this `SvgDocument` back into well-formed SVG XML with strict XML escaping.
+- `pub fun SvgDocument.ToSafeSvgString(self) -> String` — Serializes this `SvgDocument` with full XSS/SSRF sanitization enforced on every node and attribute.
+- `pub enum PathCmd { MoveTo(F64, F64) LineTo(F64, F64) CubicTo(F64, F64, F64, F64, F64, F64) QuadTo(F64, F64, F64, F64) ArcTo(F64, F64, F64, Bool, Bool, F64, F64) Close }` — Normalized absolute SVG path command emitted by `ParsePathData`.
+- `pub struct Subpath { pub pts: List[Pt2] pub closed: Bool }` — Flattened polyline subpath ready for scanline fill or stroke rasterization.
+- `pub fun ParsePathData(d: String) -> Result[List[PathCmd],SvgError]` — Parses an SVG `d` path string into normalized absolute `PathCmd` entries.
+- `pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath]` — Flattens `cmds` transformed by `mat` into polyline `Subpath`s ready for rendering.
+- `pub fun RasterizeSvgRgba(doc: SvgDocument, width: I64, height: I64, bgColor: U32) -> Result[List[U32],SvgError]` — Rasterizes an `SvgDocument` into a packed `U32` (`0xRRGGBBAA`) pixel buffer of size `width x height`.
+- `pub fun RenderSvgToImage(svgXml: String, width: I64, height: I64, bgColor: U32) -> Result[image.Image,SvgError]` — Renders SVG markup directly to an `image.Image` RGBA8888 bitmap.
+- `pub fun RenderSvgToPng(svgXml: String, width: I64, height: I64, bgColor: U32) -> Result[List[U8],SvgError]` — Renders SVG markup directly to PNG bytes via `image.EncodePng`.
+- `pub const MAX_SVG_DEPTH: I64` — Maximum element nesting depth enforced by parser and sanitizer.
+- `pub const MAX_SVG_NODES: I64` — Maximum elements allowed inside a single parsed SVG document.
+- `pub const MAX_PATH_COMMANDS: I64` — Maximum Path `d` commands allowed per path element.
+- `pub const MAX_RASTER_DIM: I64` — Maximum rasterization dimension (pixels per side).
+- `pub enum SvgErrorKind { XmlParse InvalidPath InvalidColor InvalidTransform LimitExceeded UnsafeContent InvalidDimension }` — Structured error kinds returned by `svg`.
+- `pub struct SvgError { pub kind: SvgErrorKind pub message: String }` — Structured error returned by `svg` APIs.
+- `pub fun SvgError.New(kind: SvgErrorKind, message: String) -> SvgError` — Constructs a new `SvgError`.
+- `pub fun SvgError.ToString(self) -> String` — Formats this error with a stable `"svg: <kind>: <message>"` prefix.
+- `pub struct Pt2 { pub x: F64 pub y: F64 }` — Packed 2D point in floating-point user coordinates.
+- `pub struct Affine2D { pub a: F64 pub b: F64 pub c: F64 pub d: F64 pub e: F64 pub f: F64 }` — 2D affine transformation matrix `[a c e; b d f; 0 0 1]`.
+- `pub fun Affine2D.Identity() -> Affine2D` — Returns the identity affine matrix.
+- `pub fun Affine2D.Translate(tx: F64, ty: F64) -> Affine2D` — Returns a translation matrix `(tx, ty)`.
+- `pub fun Affine2D.Scale(sx: F64, sy: F64) -> Affine2D` — Returns a scale matrix `(sx, sy)`.
+- `pub fun Affine2D.RotateDeg(angleDeg: F64) -> Affine2D` — Returns a rotation matrix by `angleDeg` degrees clockwise in SVG coordinates.
+- `pub fun Affine2D.SkewXDeg(angleDeg: F64) -> Affine2D` — Returns a horizontal skew matrix by `angleDeg` degrees.
+- `pub fun Affine2D.SkewYDeg(angleDeg: F64) -> Affine2D` — Returns a vertical skew matrix by `angleDeg` degrees.
+- `pub fun Affine2D.Mul(self, other: Affine2D) -> Affine2D` — Multiplies `self * other`.
+- `pub fun Affine2D.Apply(self, x: F64, y: F64) -> Pt2` — Applies this transform to point `(x, y)`.
+- `pub fun PackRgba(r: U8, g: U8, b: U8, a: U8) -> U32` — RGBA color packed as `0xRRGGBBAA` (`U32`) compatible with `draw2d.SurfaceRgba`.
+- `pub struct GradientStop { pub offset: F64 pub color: U32 }` — Gradient stop (`offset` in `[0, 1]`, `color` as packed `0xRRGGBBAA`).
+- `pub struct SvgGradient { pub id: String pub isRadial: Bool pub x1: F64 pub y1: F64 pub x2: F64 pub y2: F64 pub cx: F64 pub cy: F64 pub r: F64 pub stops: List[GradientStop] }` — Linear or radial gradient definition parsed from `<defs>`.
+- `pub fun SvgGradient.Sample(self, tRaw: F64) -> U32` — Evaluates the interpolated packed RGBA color at normalized parameter `t` in `[0, 1]`.
+- `pub fun SvgAsciiLower(s: String) -> String` — Ascii lowercases a string without allocations beyond one `StringBuilder`.
+- `pub fun ParseSvgColor(raw: String) -> Result[Option[U32],SvgError]` — Parses an SVG color literal (`#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, or common CSS names).
+- `pub fun ParseSvgNumberList(raw: String) -> List[F64]` — Parses a comma- or whitespace-separated list of SVG floating-point numbers.
+- `pub fun ParseTransform(raw: String) -> Result[Affine2D,SvgError]` — Parses an SVG `transform` attribute (`translate`, `scale`, `rotate`, `skewX`, `skewY`, `matrix`).
+

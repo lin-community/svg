@@ -1,0 +1,688 @@
+//! Fluent, XSS-safe SVG document and path builders with viewBox, transforms,
+//! gradients, groups, shapes, and escaped text primitives.
+
+fun FmtSvgNum(v: F64) -> String {
+	let neg = v < 0.0
+	let av = if neg { -v } else { v }
+	let scaled = (av * 100.0 + 0.5) as I64
+	let whole = scaled / 100
+	let frac = scaled % 100
+	let sb = StringBuilder.WithCapacity(16)
+	if neg && scaled > 0 {
+		sb.AppendByte(b'-')
+	}
+	sb.AppendI64(whole)
+	if frac > 0 {
+		sb.AppendByte(b'.')
+		if frac < 10 {
+			sb.AppendByte(b'0')
+			sb.AppendI64(frac)
+		} else if frac % 10 == 0 {
+			sb.AppendI64(frac / 10)
+		} else {
+			sb.AppendI64(frac)
+		}
+	}
+	sb.Build()
+}
+
+fun HexNib(v: U8) -> U8 {
+	if v < 10u8 {
+		b'0' + v
+	} else {
+		b'a' + (v - 10u8)
+	}
+}
+
+fun RgbaToHex(c: U32) -> String {
+	let r = ((c >> 24u32) & 0xFFu32) as U8
+	let g = ((c >> 16u32) & 0xFFu32) as U8
+	let b = ((c >> 8u32) & 0xFFu32) as U8
+	let a = (c & 0xFFu32) as U8
+	let sb = StringBuilder.WithCapacity(9)
+	sb.AppendByte(b'#')
+	sb.AppendByte(HexNib((r >> 4u8) & 0x0Fu8))
+	sb.AppendByte(HexNib(r & 0x0Fu8))
+	sb.AppendByte(HexNib((g >> 4u8) & 0x0Fu8))
+	sb.AppendByte(HexNib(g & 0x0Fu8))
+	sb.AppendByte(HexNib((b >> 4u8) & 0x0Fu8))
+	sb.AppendByte(HexNib(b & 0x0Fu8))
+	if a < 255u8 {
+		sb.AppendByte(HexNib((a >> 4u8) & 0x0Fu8))
+		sb.AppendByte(HexNib(a & 0x0Fu8))
+	}
+	sb.Build()
+}
+
+/// Fluent SVG Path `d` attribute builder emitting clean deterministic command strings.
+pub struct SvgPathBuilder {
+	sb: StringBuilder
+}
+
+def SvgPathBuilder {
+	/// Starts an empty path builder.
+	pub fun New() -> SvgPathBuilder {
+		SvgPathBuilder{ sb: StringBuilder.New() }
+	}
+
+	fun Sep(var self) {
+		if self.sb.Len() > 0 {
+			self.sb.AppendByte(b' ')
+		}
+	}
+
+	/// Absolute `M x y`.
+	pub fun MoveTo(var self, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("M ")
+		self.sb.Append(FmtSvgNum(x))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Relative `m dx dy`.
+	pub fun MoveBy(var self, dx: F64, dy: F64) {
+		self.Sep()
+		self.sb.Append("m ")
+		self.sb.Append(FmtSvgNum(dx))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(dy))
+	}
+
+	/// Absolute `L x y`.
+	pub fun LineTo(var self, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("L ")
+		self.sb.Append(FmtSvgNum(x))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Relative `l dx dy`.
+	pub fun LineBy(var self, dx: F64, dy: F64) {
+		self.Sep()
+		self.sb.Append("l ")
+		self.sb.Append(FmtSvgNum(dx))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(dy))
+	}
+
+	/// Absolute horizontal line `H x`.
+	pub fun HLineTo(var self, x: F64) {
+		self.Sep()
+		self.sb.Append("H ")
+		self.sb.Append(FmtSvgNum(x))
+	}
+
+	/// Absolute vertical line `V y`.
+	pub fun VLineTo(var self, y: F64) {
+		self.Sep()
+		self.sb.Append("V ")
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Absolute cubic Bezier `C x1 y1 x2 y2 x y`.
+	pub fun CubicTo(var self, x1: F64, y1: F64, x2: F64, y2: F64, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("C ")
+		self.sb.Append(FmtSvgNum(x1))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y1))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(x2))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y2))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(x))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Absolute smooth cubic Bezier `S x2 y2 x y`.
+	pub fun SmoothCubicTo(var self, x2: F64, y2: F64, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("S ")
+		self.sb.Append(FmtSvgNum(x2))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y2))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(x))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Absolute quadratic Bezier `Q x1 y1 x y`.
+	pub fun QuadTo(var self, x1: F64, y1: F64, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("Q ")
+		self.sb.Append(FmtSvgNum(x1))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y1))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(x))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Absolute smooth quadratic Bezier `T x y`.
+	pub fun SmoothQuadTo(var self, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("T ")
+		self.sb.Append(FmtSvgNum(x))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Absolute elliptical arc `A rx ry rot largeArc sweep x y`.
+	pub fun ArcTo(var self, rx: F64, ry: F64, rotDeg: F64, largeArc: Bool, sweep: Bool, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("A ")
+		self.sb.Append(FmtSvgNum(rx))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(ry))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(rotDeg))
+		self.sb.Append(if largeArc { " 1 " } else { " 0 " })
+		self.sb.Append(if sweep { "1 " } else { "0 " })
+		self.sb.Append(FmtSvgNum(x))
+		self.sb.AppendByte(b' ')
+		self.sb.Append(FmtSvgNum(y))
+	}
+
+	/// Closes the current subpath (`Z`).
+	pub fun Close(var self) {
+		self.Sep()
+		self.sb.AppendByte(b'Z')
+	}
+
+	/// Returns the assembled SVG path `d` string.
+	pub fun Build(self) -> String {
+		self.sb.Build()
+	}
+}
+
+/// Fluent, XSS-safe SVG document builder with viewBox, gradients, groups, shapes, and escaped text.
+pub struct SvgBuilder {
+	width: F64
+	height: F64
+	viewBoxX: F64
+	viewBoxY: F64
+	viewBoxW: F64
+	viewBoxH: F64
+	defs: List[SvgElement]
+	gradients: Map[String, SvgGradient]
+	stack: List[SvgElement]
+}
+
+fun SafeAttrList(attrs: List[SvgAttr]) -> List[SvgAttr] {
+	let out: List[SvgAttr] = []
+	var i: I64 = 0
+	for i < attrs.Len() {
+		let a = attrs[i]
+		if IsValidXmlName(a.name) && !IsUnsafeAttr(a.name, a.value) {
+			out.Push(a)
+		}
+		i += 1
+	}
+	out
+}
+
+fun FormatPoints(points: List[Pt2]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < points.Len() {
+		if i > 0 {
+			sb.AppendByte(b' ')
+		}
+		sb.Append(FmtSvgNum(points[i].x))
+		sb.AppendByte(b',')
+		sb.Append(FmtSvgNum(points[i].y))
+		i += 1
+	}
+	sb.Build()
+}
+
+def SvgBuilder {
+	/// Starts a new SVG document builder with `width x height` viewport.
+	pub fun New(width: F64, height: F64) -> SvgBuilder {
+		let w = if width > 0.0 { width } else { 24.0 }
+		let h = if height > 0.0 { height } else { 24.0 }
+		let root = SvgElement{
+			tag: "svg"
+			attrs: []
+			children: []
+			text: ""
+		}
+		SvgBuilder{
+			width: w
+			height: h
+			viewBoxX: 0.0
+			viewBoxY: 0.0
+			viewBoxW: w
+			viewBoxH: h
+			defs: []
+			gradients: [:]
+			stack: [root]
+		}
+	}
+
+	/// Configures an explicit `viewBox="x y w h"`.
+	pub fun WithViewBox(var self, x: F64, y: F64, w: F64, h: F64) {
+		self.viewBoxX = x
+		self.viewBoxY = y
+		if w > 0.0 {
+			self.viewBoxW = w
+		}
+		if h > 0.0 {
+			self.viewBoxH = h
+		}
+	}
+
+	fun PushChild(var self, el: SvgElement) {
+		let top = self.stack.Len() - 1
+		self.stack[top].children.Push(el)
+	}
+
+	/// Appends an XML-escaped `<title>` accessibility element.
+	pub fun Title(var self, title: String) {
+		self.PushChild(SvgElement{
+			tag: "title"
+			attrs: []
+			children: []
+			text: title
+		})
+	}
+
+	/// Appends an XML-escaped `<desc>` accessibility element.
+	pub fun Desc(var self, desc: String) {
+		self.PushChild(SvgElement{
+			tag: "desc"
+			attrs: []
+			children: []
+			text: desc
+		})
+	}
+
+	/// Registers a `<linearGradient>` inside `<defs>`.
+	pub fun AddLinearGradient(var self, id: String, x1: F64, y1: F64, x2: F64, y2: F64, stops: List[GradientStop]) {
+		if id.Len() == 0 {
+			return
+		}
+		let stopEls: List[SvgElement] = []
+		var i: I64 = 0
+		for i < stops.Len() {
+			let st = stops[i]
+			let pct = FmtSvgNum(st.offset * 100.0) + "%"
+			stopEls.Push(SvgElement{
+				tag: "stop"
+				attrs: [
+					SvgAttr{ name: "offset"; value: pct },
+					SvgAttr{ name: "stop-color"; value: RgbaToHex(st.color) },
+				]
+				children: []
+				text: ""
+			})
+			i += 1
+		}
+		self.defs.Push(SvgElement{
+			tag: "linearGradient"
+			attrs: SafeAttrList([
+				SvgAttr{ name: "id"; value: id },
+				SvgAttr{ name: "x1"; value: FmtSvgNum(x1) },
+				SvgAttr{ name: "y1"; value: FmtSvgNum(y1) },
+				SvgAttr{ name: "x2"; value: FmtSvgNum(x2) },
+				SvgAttr{ name: "y2"; value: FmtSvgNum(y2) },
+			])
+			children: stopEls
+			text: ""
+		})
+		self.gradients.Set(id, SvgGradient{
+			id: id
+			isRadial: false
+			x1: x1
+			y1: y1
+			x2: x2
+			y2: y2
+			cx: 0.5
+			cy: 0.5
+			r: 0.5
+			stops: stops
+		})
+	}
+
+	/// Registers a `<radialGradient>` inside `<defs>`.
+	pub fun AddRadialGradient(var self, id: String, cx: F64, cy: F64, r: F64, stops: List[GradientStop]) {
+		if id.Len() == 0 {
+			return
+		}
+		let stopEls: List[SvgElement] = []
+		var i: I64 = 0
+		for i < stops.Len() {
+			let st = stops[i]
+			let pct = FmtSvgNum(st.offset * 100.0) + "%"
+			stopEls.Push(SvgElement{
+				tag: "stop"
+				attrs: [
+					SvgAttr{ name: "offset"; value: pct },
+					SvgAttr{ name: "stop-color"; value: RgbaToHex(st.color) },
+				]
+				children: []
+				text: ""
+			})
+			i += 1
+		}
+		self.defs.Push(SvgElement{
+			tag: "radialGradient"
+			attrs: SafeAttrList([
+				SvgAttr{ name: "id"; value: id },
+				SvgAttr{ name: "cx"; value: FmtSvgNum(cx) },
+				SvgAttr{ name: "cy"; value: FmtSvgNum(cy) },
+				SvgAttr{ name: "r"; value: FmtSvgNum(r) },
+			])
+			children: stopEls
+			text: ""
+		})
+		self.gradients.Set(id, SvgGradient{
+			id: id
+			isRadial: true
+			x1: 0.0
+			y1: 0.0
+			x2: 1.0
+			y2: 0.0
+			cx: cx
+			cy: cy
+			r: r
+			stops: stops
+		})
+	}
+
+	/// Opens a nested `<g>` container; close with `EndGroup()`.
+	pub fun BeginGroup(var self, id: String, transform: String, fill: String, stroke: String) {
+		let attrs: List[SvgAttr] = []
+		if id.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "id"; value: id })
+		}
+		if transform.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "transform"; value: transform })
+		}
+		if fill.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "fill"; value: fill })
+		}
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		self.stack.Push(SvgElement{
+			tag: "g"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Closes the innermost open `<g>` container and attaches it to its parent.
+	pub fun EndGroup(var self) {
+		if self.stack.Len() > 1 {
+			if let .Some(g) = self.stack.Pop() {
+				self.PushChild(g)
+			}
+		}
+	}
+
+	/// Appends a `<rect>` primitive (with optional corner radius `rx`).
+	pub fun Rect(var self, x: F64, y: F64, w: F64, h: F64, rx: F64, fill: String, stroke: String, strokeWidth: F64) {
+		let attrs: List[SvgAttr] = [
+			SvgAttr{ name: "x"; value: FmtSvgNum(x) },
+			SvgAttr{ name: "y"; value: FmtSvgNum(y) },
+			SvgAttr{ name: "width"; value: FmtSvgNum(w) },
+			SvgAttr{ name: "height"; value: FmtSvgNum(h) },
+		]
+		if rx > 0.0 {
+			attrs.Push(SvgAttr{ name: "rx"; value: FmtSvgNum(rx) })
+		}
+		if fill.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "fill"; value: fill })
+		}
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		if strokeWidth > 0.0 {
+			attrs.Push(SvgAttr{ name: "stroke-width"; value: FmtSvgNum(strokeWidth) })
+		}
+		self.PushChild(SvgElement{
+			tag: "rect"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Appends a `<circle>` primitive.
+	pub fun Circle(var self, cx: F64, cy: F64, r: F64, fill: String, stroke: String, strokeWidth: F64) {
+		let attrs: List[SvgAttr] = [
+			SvgAttr{ name: "cx"; value: FmtSvgNum(cx) },
+			SvgAttr{ name: "cy"; value: FmtSvgNum(cy) },
+			SvgAttr{ name: "r"; value: FmtSvgNum(r) },
+		]
+		if fill.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "fill"; value: fill })
+		}
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		if strokeWidth > 0.0 {
+			attrs.Push(SvgAttr{ name: "stroke-width"; value: FmtSvgNum(strokeWidth) })
+		}
+		self.PushChild(SvgElement{
+			tag: "circle"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Appends an `<ellipse>` primitive.
+	pub fun Ellipse(var self, cx: F64, cy: F64, rx: F64, ry: F64, fill: String, stroke: String, strokeWidth: F64) {
+		let attrs: List[SvgAttr] = [
+			SvgAttr{ name: "cx"; value: FmtSvgNum(cx) },
+			SvgAttr{ name: "cy"; value: FmtSvgNum(cy) },
+			SvgAttr{ name: "rx"; value: FmtSvgNum(rx) },
+			SvgAttr{ name: "ry"; value: FmtSvgNum(ry) },
+		]
+		if fill.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "fill"; value: fill })
+		}
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		if strokeWidth > 0.0 {
+			attrs.Push(SvgAttr{ name: "stroke-width"; value: FmtSvgNum(strokeWidth) })
+		}
+		self.PushChild(SvgElement{
+			tag: "ellipse"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Appends a `<line>` primitive.
+	pub fun Line(var self, x1: F64, y1: F64, x2: F64, y2: F64, stroke: String, strokeWidth: F64) {
+		let attrs: List[SvgAttr] = [
+			SvgAttr{ name: "x1"; value: FmtSvgNum(x1) },
+			SvgAttr{ name: "y1"; value: FmtSvgNum(y1) },
+			SvgAttr{ name: "x2"; value: FmtSvgNum(x2) },
+			SvgAttr{ name: "y2"; value: FmtSvgNum(y2) },
+		]
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		if strokeWidth > 0.0 {
+			attrs.Push(SvgAttr{ name: "stroke-width"; value: FmtSvgNum(strokeWidth) })
+		}
+		self.PushChild(SvgElement{
+			tag: "line"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Appends a `<polyline>` primitive.
+	pub fun Polyline(var self, points: List[Pt2], stroke: String, strokeWidth: F64) {
+		let attrs: List[SvgAttr] = [
+			SvgAttr{ name: "points"; value: FormatPoints(points) },
+			SvgAttr{ name: "fill"; value: "none" },
+		]
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		if strokeWidth > 0.0 {
+			attrs.Push(SvgAttr{ name: "stroke-width"; value: FmtSvgNum(strokeWidth) })
+		}
+		self.PushChild(SvgElement{
+			tag: "polyline"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Appends a `<polygon>` primitive.
+	pub fun Polygon(var self, points: List[Pt2], fill: String, stroke: String, strokeWidth: F64) {
+		let attrs: List[SvgAttr] = [SvgAttr{ name: "points"; value: FormatPoints(points) }]
+		if fill.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "fill"; value: fill })
+		}
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		if strokeWidth > 0.0 {
+			attrs.Push(SvgAttr{ name: "stroke-width"; value: FmtSvgNum(strokeWidth) })
+		}
+		self.PushChild(SvgElement{
+			tag: "polygon"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Appends a `<path>` primitive from SVG `d` path commands.
+	pub fun Path(var self, d: String, fill: String, stroke: String, strokeWidth: F64) {
+		let attrs: List[SvgAttr] = [SvgAttr{ name: "d"; value: d }]
+		if fill.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "fill"; value: fill })
+		}
+		if stroke.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "stroke"; value: stroke })
+		}
+		if strokeWidth > 0.0 {
+			attrs.Push(SvgAttr{ name: "stroke-width"; value: FmtSvgNum(strokeWidth) })
+		}
+		self.PushChild(SvgElement{
+			tag: "path"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: ""
+		})
+	}
+
+	/// Appends an XML-escaped `<text>` primitive.
+	pub fun Text(var self, x: F64, y: F64, content: String, fontSize: F64, fill: String, anchor: String) {
+		let attrs: List[SvgAttr] = [
+			SvgAttr{ name: "x"; value: FmtSvgNum(x) },
+			SvgAttr{ name: "y"; value: FmtSvgNum(y) },
+		]
+		if fontSize > 0.0 {
+			attrs.Push(SvgAttr{ name: "font-size"; value: FmtSvgNum(fontSize) })
+		}
+		if fill.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "fill"; value: fill })
+		}
+		if anchor.Len() > 0 {
+			attrs.Push(SvgAttr{ name: "text-anchor"; value: anchor })
+		}
+		self.PushChild(SvgElement{
+			tag: "text"
+			attrs: SafeAttrList(attrs)
+			children: []
+			text: content
+		})
+	}
+
+	/// Strictly validates and appends a custom SVG element. Fails closed (`UnsafeContent`) on
+	/// forbidden tags (`<script>`, `<foreignObject>`, `<animate>`, etc.), invalid XML names,
+	/// `on*` event attributes, or unsafe `href`/`url()`/`javascript:`/`data:` values.
+	pub fun AddSafeElement(var self, tag: String, attrs: List[SvgAttr], text: String) -> Unit ! SvgError {
+		if !IsValidXmlName(tag) || IsForbiddenTag(tag) {
+			return .Err(SvgError.New(.UnsafeContent, "forbidden or invalid SVG tag: " + tag))
+		}
+		var i: I64 = 0
+		for i < attrs.Len() {
+			let a = attrs[i]
+			if !IsValidXmlName(a.name) || IsUnsafeAttr(a.name, a.value) {
+				return .Err(SvgError.New(.UnsafeContent, "forbidden or invalid SVG attribute: " + a.name))
+			}
+			i += 1
+		}
+		self.PushChild(SvgElement{
+			tag: tag
+			attrs: attrs
+			children: []
+			text: text
+		})
+		.Ok(.())
+	}
+
+	/// Finalizes any unclosed groups and returns the built `SvgDocument`.
+	pub fun BuildDocument(var self) -> SvgDocument ! SvgError {
+		for self.stack.Len() > 1 {
+			self.EndGroup()
+		}
+		let vb = FmtSvgNum(self.viewBoxX) + " " + FmtSvgNum(self.viewBoxY) + " " +
+			FmtSvgNum(self.viewBoxW) + " " + FmtSvgNum(self.viewBoxH)
+		let rootAttrs: List[SvgAttr] = [
+			SvgAttr{ name: "xmlns"; value: "http://www.w3.org/2000/svg" },
+			SvgAttr{ name: "width"; value: FmtSvgNum(self.width) },
+			SvgAttr{ name: "height"; value: FmtSvgNum(self.height) },
+			SvgAttr{ name: "viewBox"; value: vb },
+		]
+		let children: List[SvgElement] = []
+		if self.defs.Len() > 0 {
+			children.Push(SvgElement{
+				tag: "defs"
+				attrs: []
+				children: self.defs
+				text: ""
+			})
+		}
+		let body = self.stack[0].children
+		var i: I64 = 0
+		for i < body.Len() {
+			children.Push(body[i])
+			i += 1
+		}
+		let root = SvgElement{
+			tag: "svg"
+			attrs: rootAttrs
+			children: children
+			text: ""
+		}
+		.Ok(SvgDocument{
+			width: self.width
+			height: self.height
+			viewBoxX: self.viewBoxX
+			viewBoxY: self.viewBoxY
+			viewBoxW: self.viewBoxW
+			viewBoxH: self.viewBoxH
+			root: root
+			gradients: self.gradients
+		})
+	}
+
+	/// Finalizes and serializes this builder into a strictly XSS-safe SVG XML string.
+	pub fun BuildString(var self) -> String ! SvgError {
+		let doc = try self.BuildDocument()
+		.Ok(doc.ToSafeSvgString())
+	}
+}

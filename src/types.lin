@@ -297,6 +297,16 @@ pub fun ParseSvgColor(raw: String) -> ?U32 ! SvgError {
 			}
 			return .Ok(.Some(PackRgba((r * 17) as U8, (g * 17) as U8, (b * 17) as U8, 255u8)))
 		}
+		if hex.Len() == 4 {
+			let r = HexVal(hex.ByteAt(0))
+			let g = HexVal(hex.ByteAt(1))
+			let b = HexVal(hex.ByteAt(2))
+			let a = HexVal(hex.ByteAt(3))
+			if r < 0 || g < 0 || b < 0 || a < 0 {
+				return .Err(SvgError.New(.InvalidColor, "invalid #RGBA color: " + raw))
+			}
+			return .Ok(.Some(PackRgba((r * 17) as U8, (g * 17) as U8, (b * 17) as U8, (a * 17) as U8)))
+		}
 		if hex.Len() == 6 || hex.Len() == 8 {
 			var vals: Array[I64, 4] = [0, 0, 0, 255]
 			let pairs = hex.Len() / 2
@@ -313,6 +323,23 @@ pub fun ParseSvgColor(raw: String) -> ?U32 ! SvgError {
 			return .Ok(.Some(PackRgba(vals[0] as U8, vals[1] as U8, vals[2] as U8, vals[3] as U8)))
 		}
 		return .Err(SvgError.New(.InvalidColor, "unsupported hex color length: " + raw))
+	}
+	if s.StartsWith("rgba(") && s.EndsWith(")") {
+		let inner = s.Slice(5, s.Len() - 1)
+		let nums = ParseSvgNumberList(inner)
+		if nums.Len() < 4 {
+			return .Err(SvgError.New(.InvalidColor, "rgba() expects 4 components"))
+		}
+		let r = ClampByte(nums[0])
+		let g = ClampByte(nums[1])
+		let b = ClampByte(nums[2])
+		let aRaw = nums[3]
+		let a = if aRaw <= 1.0 {
+			ClampByte(aRaw * 255.0)
+		} else {
+			ClampByte(aRaw)
+		}
+		return .Ok(.Some(PackRgba(r, g, b, a)))
 	}
 	if s.StartsWith("rgb(") && s.EndsWith(")") {
 		let inner = s.Slice(4, s.Len() - 1)
@@ -340,7 +367,7 @@ pub fun ParseSvgColor(raw: String) -> ?U32 ! SvgError {
 	if s == "blue" {
 		return .Ok(.Some(PackRgba(59u8, 130u8, 246u8, 255u8)))
 	}
-	if s == "cyan" {
+	if s == "cyan" || s == "aqua" {
 		return .Ok(.Some(PackRgba(6u8, 182u8, 212u8, 255u8)))
 	}
 	if s == "yellow" {
@@ -357,6 +384,45 @@ pub fun ParseSvgColor(raw: String) -> ?U32 ! SvgError {
 	}
 	if s == "navy" {
 		return .Ok(.Some(PackRgba(15u8, 23u8, 42u8, 255u8)))
+	}
+	if s == "silver" {
+		return .Ok(.Some(PackRgba(192u8, 192u8, 192u8, 255u8)))
+	}
+	if s == "maroon" {
+		return .Ok(.Some(PackRgba(128u8, 0u8, 0u8, 255u8)))
+	}
+	if s == "olive" {
+		return .Ok(.Some(PackRgba(128u8, 128u8, 0u8, 255u8)))
+	}
+	if s == "lime" {
+		return .Ok(.Some(PackRgba(0u8, 255u8, 0u8, 255u8)))
+	}
+	if s == "teal" {
+		return .Ok(.Some(PackRgba(0u8, 128u8, 128u8, 255u8)))
+	}
+	if s == "fuchsia" || s == "magenta" {
+		return .Ok(.Some(PackRgba(255u8, 0u8, 255u8, 255u8)))
+	}
+	if s == "pink" {
+		return .Ok(.Some(PackRgba(236u8, 72u8, 153u8, 255u8)))
+	}
+	if s == "indigo" {
+		return .Ok(.Some(PackRgba(99u8, 102u8, 241u8, 255u8)))
+	}
+	if s == "gold" {
+		return .Ok(.Some(PackRgba(255u8, 215u8, 0u8, 255u8)))
+	}
+	if s == "coral" {
+		return .Ok(.Some(PackRgba(255u8, 127u8, 80u8, 255u8)))
+	}
+	if s == "crimson" {
+		return .Ok(.Some(PackRgba(220u8, 20u8, 60u8, 255u8)))
+	}
+	if s == "brown" {
+		return .Ok(.Some(PackRgba(165u8, 42u8, 42u8, 255u8)))
+	}
+	if s == "violet" {
+		return .Ok(.Some(PackRgba(139u8, 92u8, 246u8, 255u8)))
 	}
 	if s == "currentcolor" {
 		return .Ok(.Some(PackRgba(15u8, 23u8, 42u8, 255u8)))

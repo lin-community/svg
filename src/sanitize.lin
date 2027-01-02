@@ -1,0 +1,390 @@
+//! Strict XSS/SSRF validation predicates for SVG XML names, tags, URLs, attributes,
+//! and in-memory DOM trees (`IsValidXmlName`, `IsForbiddenTag`, `IsUnsafeHref`, `IsUnsafeAttr`, `SanitizeElement`).
+
+// 0 = invalid, 1 = valid continuation (`0-9`, `-`, `.`, `:`), 2 = valid start (`A-Z`, `a-z`, `_`).
+const XML_NAME_LUT: Slice[U8] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+	2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8,
+	2u8, 0u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+	2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@Inline
+@NoGC
+fun IsValidXmlNameSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	if n == 0 || XML_NAME_LUT[bs[0] as I64] != 2u8 {
+		return false
+	}
+	var i: I64 = 1
+	for i < n {
+		if XML_NAME_LUT[bs[i] as I64] == 0u8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Validates that `name` is a safe XML element/attribute QName (`[A-Za-z_][A-Za-z0-9_.:-]*`).
+pub fun IsValidXmlName(name: String) -> Bool {
+	IsValidXmlNameSlice(name.Bytes())
+}
+
+@Inline
+@NoGC
+fun LocalSliceOf(bs: Slice[U8]) -> Slice[U8] {
+	var lastColon: I64 = -1
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		if bs[i] == b':' {
+			lastColon = i
+		}
+		i += 1
+	}
+	if lastColon >= 0 {
+		bs[lastColon + 1..n]
+	} else {
+		bs
+	}
+}
+
+@NoGC
+fun IsForbiddenTagSlice(tagBytes: Slice[U8]) -> Bool {
+	let loc = LocalSliceOf(tagBytes)
+	let len = loc.Len()
+	if len == 3 {
+		return AsciiEqIgnoreCase(loc, "set")
+	}
+	if len == 4 {
+		return AsciiEqIgnoreCase(loc, "link") || AsciiEqIgnoreCase(loc, "meta") || AsciiEqIgnoreCase(loc, "base")
+	}
+	if len == 5 {
+		return AsciiEqIgnoreCase(loc, "style") || AsciiEqIgnoreCase(loc, "image") ||
+			AsciiEqIgnoreCase(loc, "embed") || AsciiEqIgnoreCase(loc, "audio") ||
+			AsciiEqIgnoreCase(loc, "video")
+	}
+	if len == 6 {
+		return AsciiEqIgnoreCase(loc, "script") || AsciiEqIgnoreCase(loc, "iframe") || AsciiEqIgnoreCase(loc, "object")
+	}
+	if len == 7 {
+		return AsciiEqIgnoreCase(loc, "animate") || AsciiEqIgnoreCase(loc, "feimage") || AsciiEqIgnoreCase(loc, "handler")
+	}
+	if len == 13 {
+		return AsciiEqIgnoreCase(loc, "foreignobject") || AsciiEqIgnoreCase(loc, "animatemotion")
+	}
+	if len == 16 {
+		return AsciiEqIgnoreCase(loc, "animatetransform")
+	}
+	false
+}
+
+/// Returns `true` for SVG tags stripped by the XSS/SSRF sanitizer (zero allocations).
+pub fun IsForbiddenTag(tag: String) -> Bool {
+	IsForbiddenTagSlice(tag.Bytes())
+}
+
+@Inline
+@NoGC
+fun IsUnsafeHrefSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			return b != b'#'
+		}
+		i += 1
+	}
+	false
+}
+
+/// Returns `true` if a URL attribute value contains unsafe schemes or external network hosts.
+/// Strips ASCII control characters and whitespace (`<= 0x20`, `0x7F`) before matching, and
+/// permits only empty strings or internal `#id` fragment references. Zero allocations.
+pub fun IsUnsafeHref(value: String) -> Bool {
+	IsUnsafeHrefSlice(value.Bytes())
+}
+
+@NoGC
+fun SliceContainsBytes(hay: Slice[U8], needle: String) -> Bool {
+	let n = hay.Len()
+	let m = needle.Len()
+	if m == 0 {
+		return true
+	}
+	if m > n {
+		return false
+	}
+	let first = needle.ByteAt(0)
+	let limit = n - m
+	var i: I64 = 0
+	for i <= limit {
+		if hay[i] == first {
+			var j: I64 = 1
+			for j < m && hay[i + j] == needle.ByteAt(j) {
+				j += 1
+			}
+			if j == m {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+/// Returns `true` if `norm` (already lowercased & control-char stripped) contains any
+/// `url(...)` reference targeting anything other than an internal `#id` fragment.
+@NoGC
+fun HasUnsafeUrlFuncSlice(norm: Slice[U8]) -> Bool {
+	let n = norm.Len()
+	var i: I64 = 0
+	for i + 4 <= n {
+		if norm[i] == b'u' && norm[i + 1] == b'r' && norm[i + 2] == b'l' && norm[i + 3] == b'(' {
+			var j = i + 4
+			for j < n && (norm[j] == b'"' || norm[j] == b'\'') {
+				j += 1
+			}
+			if j >= n || norm[j] != b'#' {
+				return true
+			}
+			i = j + 1
+		} else {
+			i += 1
+		}
+	}
+	false
+}
+
+@NoGC
+fun CheckNormalizedAttrValueUnsafe(norm: Slice[U8]) -> Bool {
+	if SliceContainsBytes(norm, "javascript:") || SliceContainsBytes(norm, "vbscript:") ||
+			SliceContainsBytes(norm, "expression(") || SliceContainsBytes(norm, "data:") ||
+			SliceContainsBytes(norm, "@import") || SliceContainsBytes(norm, "behavior:") ||
+			SliceContainsBytes(norm, "-moz-binding") {
+		return true
+	}
+	HasUnsafeUrlFuncSlice(norm)
+}
+
+@Inline
+@NoGC
+fun IsHrefLikeAttrName(loc: Slice[U8]) -> Bool {
+	let ll = loc.Len()
+	if ll < 3 || ll > 10 {
+		return false
+	}
+	let c0 = AsciiLowerByte(loc[0])
+	if ll == 4 {
+		return (c0 == b'h' && AsciiEqIgnoreCase(loc, "href")) || (c0 == b'd' && AsciiEqIgnoreCase(loc, "data"))
+	}
+	if ll == 3 {
+		return c0 == b's' && AsciiEqIgnoreCase(loc, "src")
+	}
+	if ll == 6 {
+		return (c0 == b'a' && AsciiEqIgnoreCase(loc, "action")) || (c0 == b'p' && AsciiEqIgnoreCase(loc, "poster"))
+	}
+	ll == 10 && c0 == b'f' && AsciiEqIgnoreCase(loc, "formaction")
+}
+
+@Cold
+fun CheckObfuscatedAttrNameUnsafe(nameBytes: Slice[U8], valBytes: Slice[U8]) -> Bool {
+	let rawNLen = nameBytes.Len()
+	var nameBuf: Array[U8, 64] = Array[U8, 64].Zero()
+	var nLen: I64 = 0
+	var lastColon: I64 = -1
+	var ni: I64 = 0
+	for ni < rawNLen {
+		let b = nameBytes[ni]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			let lb = AsciiLowerByte(b)
+			if nLen < 64 {
+				nameBuf[nLen] = lb
+			}
+			if lb == b':' {
+				lastColon = nLen
+			}
+			nLen += 1
+		}
+		ni += 1
+	}
+	if nLen <= 64 {
+		let nSlice = nameBuf[0..nLen]
+		if nLen >= 2 && nSlice[0] == b'o' && nSlice[1] == b'n' {
+			return true
+		}
+		let loc = if lastColon >= 0 {
+			nSlice[lastColon + 1..nLen]
+		} else {
+			nSlice
+		}
+		if loc.Len() >= 2 && loc[0] == b'o' && loc[1] == b'n' {
+			return true
+		}
+		return IsHrefLikeAttrName(loc) && IsUnsafeHrefSlice(valBytes)
+	}
+	let dynName = List[U8].WithCapacity(nLen)
+	var k: I64 = 0
+	for k < rawNLen {
+		let b = nameBytes[k]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			dynName.Push(AsciiLowerByte(b))
+		}
+		k += 1
+	}
+	let nSlice = dynName.AsSlice()
+	if nSlice.Len() >= 2 && nSlice[0] == b'o' && nSlice[1] == b'n' {
+		return true
+	}
+	let loc = LocalSliceOf(nSlice)
+	if loc.Len() >= 2 && loc[0] == b'o' && loc[1] == b'n' {
+		return true
+	}
+	IsHrefLikeAttrName(loc) && IsUnsafeHrefSlice(valBytes)
+}
+
+@NoGC
+fun AttrValueNeedsDeepScan(valBytes: Slice[U8]) -> Bool {
+	let vLen = valBytes.Len()
+	var hasDash = false
+	var hasB = false
+	var vi: I64 = 0
+	for vi < vLen {
+		let b = valBytes[vi]
+		if b == b':' || b == b'(' || b == b'@' {
+			return true
+		}
+		if b == b'-' {
+			if hasB {
+				return true
+			}
+			hasDash = true
+		} else if b == b'b' || b == b'B' {
+			if hasDash {
+				return true
+			}
+			hasB = true
+		}
+		vi += 1
+	}
+	false
+}
+
+@Cold
+fun CheckTriggeredAttrValueUnsafe(valBytes: Slice[U8]) -> Bool {
+	let vLen = valBytes.Len()
+	if vLen <= 256 {
+		var valBuf: Array[U8, 256] = Array[U8, 256].Zero()
+		var outLen: I64 = 0
+		var j: I64 = 0
+		for j < vLen {
+			let b = valBytes[j]
+			if b > 0x20u8 && b != 0x7Fu8 {
+				valBuf[outLen] = AsciiLowerByte(b)
+				outLen += 1
+			}
+			j += 1
+		}
+		return CheckNormalizedAttrValueUnsafe(valBuf[0..outLen])
+	}
+	let dynVal = List[U8].WithCapacity(vLen)
+	var j: I64 = 0
+	for j < vLen {
+		let b = valBytes[j]
+		if b > 0x20u8 && b != 0x7Fu8 {
+			dynVal.Push(AsciiLowerByte(b))
+		}
+		j += 1
+	}
+	CheckNormalizedAttrValueUnsafe(dynVal.AsSlice())
+}
+
+fun IsUnsafeAttrSlices(nameBytes: Slice[U8], valBytes: Slice[U8]) -> Bool {
+	let rawNLen = nameBytes.Len()
+	var lastColon: I64 = -1
+	var hasControl = false
+	var ni: I64 = 0
+	for ni < rawNLen {
+		let b = nameBytes[ni]
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			hasControl = true
+			break
+		}
+		if b == b':' {
+			lastColon = ni
+		}
+		ni += 1
+	}
+	if hasControl {
+		if CheckObfuscatedAttrNameUnsafe(nameBytes, valBytes) {
+			return true
+		}
+	} else {
+		if rawNLen >= 2 && AsciiLowerByte(nameBytes[0]) == b'o' && AsciiLowerByte(nameBytes[1]) == b'n' {
+			return true
+		}
+		let loc = if lastColon >= 0 {
+			nameBytes[lastColon + 1..rawNLen]
+		} else {
+			nameBytes
+		}
+		if loc.Len() >= 2 && AsciiLowerByte(loc[0]) == b'o' && AsciiLowerByte(loc[1]) == b'n' {
+			return true
+		}
+		if IsHrefLikeAttrName(loc) && IsUnsafeHrefSlice(valBytes) {
+			return true
+		}
+	}
+	if !AttrValueNeedsDeepScan(valBytes) {
+		return false
+	}
+	CheckTriggeredAttrValueUnsafe(valBytes)
+}
+
+/// Returns `true` if an attribute should be stripped by the XSS/SSRF sanitizer.
+pub fun IsUnsafeAttr(name: String, value: String) -> Bool {
+	IsUnsafeAttrSlices(name.Bytes(), value.Bytes())
+}
+
+/// Recursively sanitizes an in-memory `SvgElement` tree, stripping forbidden tags, invalid
+/// XML names, event handlers, and unsafe href/url/script attributes.
+pub fun SanitizeElement(el: SvgElement) -> ?SvgElement {
+	if !IsValidXmlName(el.tag) || IsForbiddenTag(el.tag) {
+		return .None
+	}
+	let cleanAttrs: List[SvgAttr] = []
+	var ai: I64 = 0
+	for ai < el.attrs.Len() {
+		let a = el.attrs[ai]
+		if IsValidXmlName(a.name) && !IsUnsafeAttr(a.name, a.value) {
+			cleanAttrs.Push(a)
+		}
+		ai += 1
+	}
+	let cleanChildren: List[SvgElement] = []
+	var ci: I64 = 0
+	for ci < el.children.Len() {
+		if let .Some(ch) = SanitizeElement(el.children[ci]) {
+			cleanChildren.Push(ch)
+		}
+		ci += 1
+	}
+	.Some(SvgElement{
+		tag: el.tag
+		attrs: cleanAttrs
+		children: cleanChildren
+		text: el.text
+	})
+}

@@ -1,7 +1,6 @@
-//! Core SVG types, colors, 2D affine matrices, gradients, and error definitions.
+//! Core SVG types, 2D affine matrices, gradients, and error definitions.
 
 import core.math
-import std.strings
 
 /// Maximum element nesting depth enforced by parser and sanitizer.
 pub const MAX_SVG_DEPTH: I64 = 64
@@ -14,26 +13,6 @@ pub const MAX_PATH_COMMANDS: I64 = 16384
 
 /// Maximum rasterization dimension (pixels per side).
 pub const MAX_RASTER_DIM: I64 = 4096
-
-const SVG_POW10_F64: Slice[F64] = [
-	1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
-	10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0,
-	1000000000000000.0,
-]
-
-const SVG_HEX_LUT: Slice[I64] = [
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1, -1, 10, 11, 12, 13, 14, 15, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 10,
-	11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-]
 
 /// Structured error kinds returned by `svg`.
 pub enum SvgErrorKind {
@@ -54,11 +33,13 @@ pub struct SvgError {
 
 def SvgError {
 	/// Constructs a new `SvgError`.
+	@Cold
 	pub fun New(kind: SvgErrorKind, message: String) -> SvgError {
 		SvgError{ kind: kind; message: message }
 	}
 
 	/// Formats this error with a stable `"svg: <kind>: <message>"` prefix.
+	@Cold
 	pub fun ToString(self) -> String {
 		let tag = match self.kind {
 			.XmlParse => "xml_parse"
@@ -91,6 +72,8 @@ pub struct Affine2D {
 
 def Affine2D {
 	/// Returns the identity affine matrix.
+	@Inline
+	@NoGC
 	pub fun Identity() -> Affine2D {
 		Affine2D{
 			a: 1.0
@@ -103,6 +86,8 @@ def Affine2D {
 	}
 
 	/// Returns a translation matrix `(tx, ty)`.
+	@Inline
+	@NoGC
 	pub fun Translate(tx: F64, ty: F64) -> Affine2D {
 		Affine2D{
 			a: 1.0
@@ -115,6 +100,8 @@ def Affine2D {
 	}
 
 	/// Returns a scale matrix `(sx, sy)`.
+	@Inline
+	@NoGC
 	pub fun Scale(sx: F64, sy: F64) -> Affine2D {
 		Affine2D{
 			a: sx
@@ -168,6 +155,8 @@ def Affine2D {
 	}
 
 	/// Multiplies `self * other`.
+	@Inline
+	@NoGC
 	pub fun Mul(self, other: Affine2D) -> Affine2D {
 		Affine2D{
 			a: self.a * other.a + self.c * other.b
@@ -180,6 +169,8 @@ def Affine2D {
 	}
 
 	/// Applies this transform to point `(x, y)`.
+	@Inline
+	@NoGC
 	pub fun Apply(self, x: F64, y: F64) -> Pt2 {
 		Pt2{
 			x: self.a * x + self.c * y + self.e
@@ -189,6 +180,8 @@ def Affine2D {
 }
 
 /// RGBA color packed as `0xRRGGBBAA` (`U32`) compatible with `draw2d.SurfaceRgba`.
+@Inline
+@NoGC
 pub fun PackRgba(r: U8, g: U8, b: U8, a: U8) -> U32 {
 	((r as U32) << 24u32) | ((g as U32) << 16u32) | ((b as U32) << 8u32) | (a as U32)
 }
@@ -211,6 +204,25 @@ pub struct SvgGradient {
 	pub cy: F64
 	pub r: F64
 	pub stops: List[GradientStop]
+}
+
+@Inline
+@NoGC
+fun LerpRgba(c0: U32, c1: U32, u: F64) -> U32 {
+	let r0 = ((c0 >> 24u32) & 0xFFu32) as F64
+	let g0 = ((c0 >> 16u32) & 0xFFu32) as F64
+	let b0 = ((c0 >> 8u32) & 0xFFu32) as F64
+	let a0 = (c0 & 0xFFu32) as F64
+	let r1 = ((c1 >> 24u32) & 0xFFu32) as F64
+	let g1 = ((c1 >> 16u32) & 0xFFu32) as F64
+	let b1 = ((c1 >> 8u32) & 0xFFu32) as F64
+	let a1 = (c1 & 0xFFu32) as F64
+	PackRgba(
+		(r0 + (r1 - r0) * u + 0.5) as U8,
+		(g0 + (g1 - g0) * u + 0.5) as U8,
+		(b0 + (b1 - b0) * u + 0.5) as U8,
+		(a0 + (a1 - a0) * u + 0.5) as U8,
+	)
 }
 
 def SvgGradient {
@@ -247,600 +259,10 @@ def SvgGradient {
 				} else {
 					0.0
 				}
-				let r0 = ((s0.color >> 24u32) & 0xFFu32) as F64
-				let g0 = ((s0.color >> 16u32) & 0xFFu32) as F64
-				let b0 = ((s0.color >> 8u32) & 0xFFu32) as F64
-				let a0 = (s0.color & 0xFFu32) as F64
-				let r1 = ((s1.color >> 24u32) & 0xFFu32) as F64
-				let g1 = ((s1.color >> 16u32) & 0xFFu32) as F64
-				let b1 = ((s1.color >> 8u32) & 0xFFu32) as F64
-				let a1 = (s1.color & 0xFFu32) as F64
-				return PackRgba(
-					(r0 + (r1 - r0) * u + 0.5) as U8,
-					(g0 + (g1 - g0) * u + 0.5) as U8,
-					(b0 + (b1 - b0) * u + 0.5) as U8,
-					(a0 + (a1 - a0) * u + 0.5) as U8,
-				)
+				return LerpRgba(s0.color, s1.color, u)
 			}
 			i += 1
 		}
 		self.stops[n - 1].color
 	}
-}
-
-@Inline
-fun AsciiLowerByte(b: U8) -> U8 {
-	if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
-}
-
-/// Zero-alloc ASCII case-insensitive equality against an already-lowercase ASCII literal.
-@Inline
-fun AsciiEqIgnoreCase(bs: Slice[U8], litLower: String) -> Bool {
-	let n = bs.Len()
-	if n != litLower.Len() {
-		return false
-	}
-	var i: I64 = 0
-	for i < n {
-		if AsciiLowerByte(bs[i]) != litLower.ByteAt(i) {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-/// Zero-alloc ASCII case-insensitive prefix check against an already-lowercase ASCII literal.
-@Inline
-fun AsciiStartsWithIgnoreCase(bs: Slice[U8], prefixLower: String) -> Bool {
-	let m = prefixLower.Len()
-	if bs.Len() < m {
-		return false
-	}
-	var i: I64 = 0
-	for i < m {
-		if AsciiLowerByte(bs[i]) != prefixLower.ByteAt(i) {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-/// ASCII-lowercases a string; returns `s` directly with zero allocations when already lowercase.
-pub fun SvgAsciiLower(s: String) -> String {
-	let bs = s.Bytes()
-	let n = bs.Len()
-	var i: I64 = 0
-	for i < n {
-		let b = bs[i]
-		if b >= b'A' && b <= b'Z' {
-			let sb = StringBuilder.WithCapacity(n)
-			if i > 0 {
-				sb.Append(s[0..i])
-			}
-			var j = i
-			for j < n {
-				let c = bs[j]
-				if c >= b'A' && c <= b'Z' {
-					sb.AppendByte(c + 32u8)
-				} else {
-					sb.AppendByte(c)
-				}
-				j += 1
-			}
-			return sb.Build()
-		}
-		i += 1
-	}
-	s
-}
-
-/// Zero-alloc exact decimal float parser for `bs[start..end]` (`<= 15` significant digits),
-/// falling back to `F64.Parse` only for scientific notation or long mantissas.
-fun ParseSvgF64Slice(bs: Slice[U8], start: I64, end: I64) -> ?F64 {
-	if start >= end {
-		return .None
-	}
-	var i = start
-	var neg = false
-	let first = bs[i]
-	if first == b'-' {
-		neg = true
-		i += 1
-	} else if first == b'+' {
-		i += 1
-	}
-	if i < end {
-		var mantissa: I64 = 0
-		var sigDigits: I64 = 0
-		var seenDot = false
-		var fracDigits: I64 = 0
-		var totalDigits: I64 = 0
-		var fastOk = true
-		for i < end {
-			let b = bs[i]
-			if b >= b'0' && b <= b'9' {
-				let d = (b - b'0') as I64
-				totalDigits += 1
-				if seenDot {
-					fracDigits += 1
-				}
-				if sigDigits > 0 || d != 0 {
-					sigDigits += 1
-					if sigDigits > 15 {
-						fastOk = false
-						break
-					}
-					mantissa = mantissa * 10 + d
-				}
-			} else if b == b'.' && !seenDot {
-				seenDot = true
-			} else {
-				fastOk = false
-				break
-			}
-			i += 1
-		}
-		if fastOk && totalDigits > 0 && fracDigits <= 15 {
-			var v = mantissa as F64
-			if fracDigits > 0 {
-				v = v / SVG_POW10_F64[fracDigits]
-			}
-			if neg {
-				v = -v
-			}
-			return .Some(v)
-		}
-	}
-	F64.Parse(String.FromBytes(bs[start..end]))
-}
-
-/// Parses the first SVG floating-point number from `raw` with zero allocations.
-fun ParseFirstSvgNumber(raw: String) -> ?F64 {
-	let bs = raw.Bytes()
-	let n = bs.Len()
-	var i: I64 = 0
-	for i < n {
-		for i < n && (bs[i] == b' ' || bs[i] == b'\t' || bs[i] == b'\n' || bs[i] == b'\r' || bs[i] == b',') {
-			i += 1
-		}
-		if i >= n {
-			return .None
-		}
-		let start = i
-		if bs[i] == b'+' || bs[i] == b'-' {
-			i += 1
-		}
-		var sawDot = false
-		var sawDigit = false
-		for i < n {
-			let c = bs[i]
-			if c >= b'0' && c <= b'9' {
-				sawDigit = true
-				i += 1
-			} else if c == b'.' && !sawDot {
-				sawDot = true
-				i += 1
-			} else {
-				break
-			}
-		}
-		if i < n && (bs[i] == b'e' || bs[i] == b'E') {
-			i += 1
-			if i < n && (bs[i] == b'+' || bs[i] == b'-') {
-				i += 1
-			}
-			for i < n && bs[i] >= b'0' && bs[i] <= b'9' {
-				i += 1
-			}
-		}
-		if sawDigit {
-			if let .Some(v) = ParseSvgF64Slice(bs, start, i) {
-				return .Some(v)
-			}
-		} else {
-			i += 1
-		}
-	}
-	.None
-}
-
-/// Parses up to 4 SVG numbers from `bs` into a fixed stack array, returning count parsed (0 allocs).
-fun ParseUpTo6NumbersSlice(bs: Slice[U8], var dst: Array[F64, 6]) -> I64 {
-	let n = bs.Len()
-	var i: I64 = 0
-	var count: I64 = 0
-	for i < n {
-		for i < n && (bs[i] == b' ' || bs[i] == b'\t' || bs[i] == b'\n' || bs[i] == b'\r' || bs[i] == b',') {
-			i += 1
-		}
-		if i >= n {
-			break
-		}
-		let start = i
-		if bs[i] == b'+' || bs[i] == b'-' {
-			i += 1
-		}
-		var sawDot = false
-		var sawDigit = false
-		for i < n {
-			let c = bs[i]
-			if c >= b'0' && c <= b'9' {
-				sawDigit = true
-				i += 1
-			} else if c == b'.' && !sawDot {
-				sawDot = true
-				i += 1
-			} else {
-				break
-			}
-		}
-		if i < n && (bs[i] == b'e' || bs[i] == b'E') {
-			i += 1
-			if i < n && (bs[i] == b'+' || bs[i] == b'-') {
-				i += 1
-			}
-			for i < n && bs[i] >= b'0' && bs[i] <= b'9' {
-				i += 1
-			}
-		}
-		if sawDigit {
-			if let .Some(f) = ParseSvgF64Slice(bs, start, i) {
-				if count < 6 {
-					dst[count] = f
-				}
-				count += 1
-			}
-		} else {
-			i += 1
-		}
-	}
-	count
-}
-
-/// Parses an SVG color literal (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, or CSS names).
-/// Returns `.None` for `""` or `"none"`. Zero allocations on success.
-pub fun ParseSvgColor(raw: String) -> ?U32 ! SvgError {
-	let all = raw.Bytes()
-	var lo: I64 = 0
-	var hi = all.Len()
-	for lo < hi && (all[lo] == b' ' || all[lo] == b'\t' || all[lo] == b'\n' || all[lo] == b'\r') {
-		lo += 1
-	}
-	for hi > lo && (all[hi - 1] == b' ' || all[hi - 1] == b'\t' || all[hi - 1] == b'\n' || all[hi - 1] == b'\r') {
-		hi -= 1
-	}
-	let len = hi - lo
-	if len == 0 {
-		return .Ok(.None)
-	}
-	let s = all[lo..hi]
-	if s[0] == b'#' {
-		let hlen = len - 1
-		if hlen == 6 {
-			let r0 = SVG_HEX_LUT[s[1] as I64]
-			let r1 = SVG_HEX_LUT[s[2] as I64]
-			let g0 = SVG_HEX_LUT[s[3] as I64]
-			let g1 = SVG_HEX_LUT[s[4] as I64]
-			let b0 = SVG_HEX_LUT[s[5] as I64]
-			let b1 = SVG_HEX_LUT[s[6] as I64]
-			if (r0 | r1 | g0 | g1 | b0 | b1) < 0 {
-				return .Err(SvgError.New(.InvalidColor, "invalid hex color: " + raw))
-			}
-			return .Ok(.Some(PackRgba(((r0 << 4) | r1) as U8, ((g0 << 4) | g1) as U8, ((b0 << 4) | b1) as U8, 255u8)))
-		}
-		if hlen == 3 {
-			let r = SVG_HEX_LUT[s[1] as I64]
-			let g = SVG_HEX_LUT[s[2] as I64]
-			let b = SVG_HEX_LUT[s[3] as I64]
-			if (r | g | b) < 0 {
-				return .Err(SvgError.New(.InvalidColor, "invalid #RGB color: " + raw))
-			}
-			return .Ok(.Some(PackRgba((r * 17) as U8, (g * 17) as U8, (b * 17) as U8, 255u8)))
-		}
-		if hlen == 8 {
-			let r0 = SVG_HEX_LUT[s[1] as I64]
-			let r1 = SVG_HEX_LUT[s[2] as I64]
-			let g0 = SVG_HEX_LUT[s[3] as I64]
-			let g1 = SVG_HEX_LUT[s[4] as I64]
-			let b0 = SVG_HEX_LUT[s[5] as I64]
-			let b1 = SVG_HEX_LUT[s[6] as I64]
-			let a0 = SVG_HEX_LUT[s[7] as I64]
-			let a1 = SVG_HEX_LUT[s[8] as I64]
-			if (r0 | r1 | g0 | g1 | b0 | b1 | a0 | a1) < 0 {
-				return .Err(SvgError.New(.InvalidColor, "invalid hex color: " + raw))
-			}
-			return .Ok(.Some(PackRgba(((r0 << 4) | r1) as U8, ((g0 << 4) | g1) as U8, ((b0 << 4) | b1) as U8, ((a0 << 4) | a1) as U8)))
-		}
-		if hlen == 4 {
-			let r = SVG_HEX_LUT[s[1] as I64]
-			let g = SVG_HEX_LUT[s[2] as I64]
-			let b = SVG_HEX_LUT[s[3] as I64]
-			let a = SVG_HEX_LUT[s[4] as I64]
-			if (r | g | b | a) < 0 {
-				return .Err(SvgError.New(.InvalidColor, "invalid #RGBA color: " + raw))
-			}
-			return .Ok(.Some(PackRgba((r * 17) as U8, (g * 17) as U8, (b * 17) as U8, (a * 17) as U8)))
-		}
-		return .Err(SvgError.New(.InvalidColor, "unsupported hex color length: " + raw))
-	}
-	if s[len - 1] == b')' {
-		if len > 6 && AsciiStartsWithIgnoreCase(s, "rgba(") {
-			var nums: Array[F64, 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-			let cnt = ParseUpTo6NumbersSlice(s[5..len - 1], var nums)
-			if cnt < 4 {
-				return .Err(SvgError.New(.InvalidColor, "rgba() expects 4 components"))
-			}
-			let r = ClampByte(nums[0])
-			let g = ClampByte(nums[1])
-			let b = ClampByte(nums[2])
-			let aRaw = nums[3]
-			let a = if aRaw <= 1.0 {
-				ClampByte(aRaw * 255.0)
-			} else {
-				ClampByte(aRaw)
-			}
-			return .Ok(.Some(PackRgba(r, g, b, a)))
-		}
-		if len > 5 && AsciiStartsWithIgnoreCase(s, "rgb(") {
-			var nums: Array[F64, 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-			let cnt = ParseUpTo6NumbersSlice(s[4..len - 1], var nums)
-			if cnt < 3 {
-				return .Err(SvgError.New(.InvalidColor, "rgb() expects 3 components"))
-			}
-			return .Ok(.Some(PackRgba(ClampByte(nums[0]), ClampByte(nums[1]), ClampByte(nums[2]), 255u8)))
-		}
-	}
-	if len == 3 {
-		if AsciiEqIgnoreCase(s, "red") {
-			return .Ok(.Some(PackRgba(239u8, 68u8, 68u8, 255u8)))
-		}
-	} else if len == 4 {
-		if AsciiEqIgnoreCase(s, "none") {
-			return .Ok(.None)
-		}
-		if AsciiEqIgnoreCase(s, "blue") {
-			return .Ok(.Some(PackRgba(59u8, 130u8, 246u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "cyan") || AsciiEqIgnoreCase(s, "aqua") {
-			return .Ok(.Some(PackRgba(6u8, 182u8, 212u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "gray") || AsciiEqIgnoreCase(s, "grey") {
-			return .Ok(.Some(PackRgba(107u8, 114u8, 128u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "navy") {
-			return .Ok(.Some(PackRgba(15u8, 23u8, 42u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "lime") {
-			return .Ok(.Some(PackRgba(0u8, 255u8, 0u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "teal") {
-			return .Ok(.Some(PackRgba(0u8, 128u8, 128u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "pink") {
-			return .Ok(.Some(PackRgba(236u8, 72u8, 153u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "gold") {
-			return .Ok(.Some(PackRgba(255u8, 215u8, 0u8, 255u8)))
-		}
-	} else if len == 5 {
-		if AsciiEqIgnoreCase(s, "black") {
-			return .Ok(.Some(PackRgba(0u8, 0u8, 0u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "white") {
-			return .Ok(.Some(PackRgba(255u8, 255u8, 255u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "green") {
-			return .Ok(.Some(PackRgba(34u8, 197u8, 94u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "olive") {
-			return .Ok(.Some(PackRgba(128u8, 128u8, 0u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "coral") {
-			return .Ok(.Some(PackRgba(255u8, 127u8, 80u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "brown") {
-			return .Ok(.Some(PackRgba(165u8, 42u8, 42u8, 255u8)))
-		}
-	} else if len == 6 {
-		if AsciiEqIgnoreCase(s, "yellow") {
-			return .Ok(.Some(PackRgba(234u8, 179u8, 8u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "orange") {
-			return .Ok(.Some(PackRgba(249u8, 115u8, 22u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "purple") {
-			return .Ok(.Some(PackRgba(168u8, 85u8, 247u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "silver") {
-			return .Ok(.Some(PackRgba(192u8, 192u8, 192u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "maroon") {
-			return .Ok(.Some(PackRgba(128u8, 0u8, 0u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "indigo") {
-			return .Ok(.Some(PackRgba(99u8, 102u8, 241u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "violet") {
-			return .Ok(.Some(PackRgba(139u8, 92u8, 246u8, 255u8)))
-		}
-	} else if len == 7 {
-		if AsciiEqIgnoreCase(s, "fuchsia") || AsciiEqIgnoreCase(s, "magenta") {
-			return .Ok(.Some(PackRgba(255u8, 0u8, 255u8, 255u8)))
-		}
-		if AsciiEqIgnoreCase(s, "crimson") {
-			return .Ok(.Some(PackRgba(220u8, 20u8, 60u8, 255u8)))
-		}
-	} else if len == 11 {
-		if AsciiEqIgnoreCase(s, "transparent") {
-			return .Ok(.Some(0u32))
-		}
-	} else if len == 12 {
-		if AsciiEqIgnoreCase(s, "currentcolor") {
-			return .Ok(.Some(PackRgba(15u8, 23u8, 42u8, 255u8)))
-		}
-	}
-	.Err(SvgError.New(.InvalidColor, "unknown color: " + raw))
-}
-
-fun ClampByte(v: F64) -> U8 {
-	if v <= 0.0 {
-		0u8
-	} else if v >= 255.0 {
-		255u8
-	} else {
-		(v + 0.5) as U8
-	}
-}
-
-/// Appends comma- or whitespace-separated SVG floating-point numbers from `raw` directly into `dst`,
-/// returning the number of parsed floats.
-pub fun ParseSvgNumberListInto(raw: String, dst: List[F64]) -> I64 {
-	let bs = raw.Bytes()
-	let n = bs.Len()
-	let startLen = dst.Len()
-	var i: I64 = 0
-	for i < n {
-		for i < n && (bs[i] == b' ' || bs[i] == b'\t' || bs[i] == b'\n' || bs[i] == b'\r' || bs[i] == b',') {
-			i += 1
-		}
-		if i >= n {
-			break
-		}
-		let start = i
-		if bs[i] == b'+' || bs[i] == b'-' {
-			i += 1
-		}
-		var sawDot = false
-		var sawDigit = false
-		for i < n {
-			let c = bs[i]
-			if c >= b'0' && c <= b'9' {
-				sawDigit = true
-				i += 1
-			} else if c == b'.' && !sawDot {
-				sawDot = true
-				i += 1
-			} else {
-				break
-			}
-		}
-		if i < n && (bs[i] == b'e' || bs[i] == b'E') {
-			i += 1
-			if i < n && (bs[i] == b'+' || bs[i] == b'-') {
-				i += 1
-			}
-			for i < n && bs[i] >= b'0' && bs[i] <= b'9' {
-				i += 1
-			}
-		}
-		if sawDigit {
-			if let .Some(f) = ParseSvgF64Slice(bs, start, i) {
-				dst.Push(f)
-			}
-		} else {
-			i += 1
-		}
-	}
-	dst.Len() - startLen
-}
-
-/// Parses a comma- or whitespace-separated list of SVG floating-point numbers.
-pub fun ParseSvgNumberList(raw: String) -> List[F64] {
-	let out: List[F64] = []
-	_ = ParseSvgNumberListInto(raw, out)
-	out
-}
-
-/// Parses an SVG `transform` attribute (`translate`, `scale`, `rotate`, `skewX`, `skewY`, `matrix`).
-/// Zero allocations on success.
-pub fun ParseTransform(raw: String) -> Affine2D ! SvgError {
-	var cur = Affine2D.Identity()
-	let bs = raw.Bytes()
-	let n = bs.Len()
-	var i: I64 = 0
-	var args: Array[F64, 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-	for i < n {
-		for i < n && (bs[i] == b' ' || bs[i] == b'\t' || bs[i] == b'\n' || bs[i] == b'\r' || bs[i] == b',') {
-			i += 1
-		}
-		if i >= n {
-			break
-		}
-		let nameStart = i
-		for i < n && ((bs[i] >= b'a' && bs[i] <= b'z') || (bs[i] >= b'A' && bs[i] <= b'Z')) {
-			i += 1
-		}
-		let fnSlice = bs[nameStart..i]
-		for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
-			i += 1
-		}
-		if i >= n || bs[i] != b'(' {
-			return .Err(SvgError.New(.InvalidTransform, "expected '(' after transform: " + String.FromBytes(fnSlice)))
-		}
-		i += 1
-		let argStart = i
-		for i < n && bs[i] != b')' {
-			i += 1
-		}
-		if i >= n {
-			return .Err(SvgError.New(.InvalidTransform, "unclosed '(' in transform: " + String.FromBytes(fnSlice)))
-		}
-		let argc = ParseUpTo6NumbersSlice(bs[argStart..i], var args)
-		i += 1
-		var m = Affine2D.Identity()
-		if AsciiEqIgnoreCase(fnSlice, "translate") {
-			let tx = if argc >= 1 { args[0] } else { 0.0 }
-			let ty = if argc >= 2 { args[1] } else { 0.0 }
-			m = Affine2D.Translate(tx, ty)
-		} else if AsciiEqIgnoreCase(fnSlice, "scale") {
-			if argc < 1 {
-				return .Err(SvgError.New(.InvalidTransform, "scale requires at least 1 argument"))
-			}
-			let sx = args[0]
-			let sy = if argc >= 2 { args[1] } else { sx }
-			m = Affine2D.Scale(sx, sy)
-		} else if AsciiEqIgnoreCase(fnSlice, "rotate") {
-			if argc < 1 {
-				return .Err(SvgError.New(.InvalidTransform, "rotate requires angle"))
-			}
-			let ang = args[0]
-			if argc >= 3 {
-				let cx = args[1]
-				let cy = args[2]
-				m = Affine2D.Translate(cx, cy)
-					.Mul(Affine2D.RotateDeg(ang))
-					.Mul(Affine2D.Translate(-cx, -cy))
-			} else {
-				m = Affine2D.RotateDeg(ang)
-			}
-		} else if AsciiEqIgnoreCase(fnSlice, "skewx") {
-			if argc < 1 {
-				return .Err(SvgError.New(.InvalidTransform, "skewX requires angle"))
-			}
-			m = Affine2D.SkewXDeg(args[0])
-		} else if AsciiEqIgnoreCase(fnSlice, "skewy") {
-			if argc < 1 {
-				return .Err(SvgError.New(.InvalidTransform, "skewY requires angle"))
-			}
-			m = Affine2D.SkewYDeg(args[0])
-		} else if AsciiEqIgnoreCase(fnSlice, "matrix") {
-			if argc != 6 {
-				return .Err(SvgError.New(.InvalidTransform, "matrix requires exactly 6 arguments"))
-			}
-			m = Affine2D{
-				a: args[0]
-				b: args[1]
-				c: args[2]
-				d: args[3]
-				e: args[4]
-				f: args[5]
-			}
-		} else {
-			return .Err(SvgError.New(.InvalidTransform, "unsupported transform function: " + String.FromBytes(fnSlice)))
-		}
-		cur = cur.Mul(m)
-	}
-	.Ok(cur)
 }

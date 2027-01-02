@@ -1,0 +1,368 @@
+//! SVG shape-to-path builders and axis-aligned `<rect>` SIMD fast path.
+
+import draw2d
+
+fun BuildShapePath(el: SvgElement, tb: Slice[U8]) -> List[PathCmd] ! SvgError {
+	let n = tb.Len()
+	if n == 4 && AsciiEqIgnoreCase(tb, "path") {
+		let d = el.GetAttrOr("d", "")
+		if d.Len() == 0 {
+			return .Ok([])
+		}
+		return ParsePathData(d)
+	}
+	if n == 4 && AsciiEqIgnoreCase(tb, "rect") {
+		let x = el.GetF64Or("x", 0.0)
+		let y = el.GetF64Or("y", 0.0)
+		let w = el.GetF64Or("width", 0.0)
+		let h = el.GetF64Or("height", 0.0)
+		if w <= 0.0 || h <= 0.0 {
+			return .Ok([])
+		}
+		var rx = el.GetF64Or("rx", 0.0)
+		var ry = el.GetF64Or("ry", rx)
+		if rx <= 0.0 && ry > 0.0 {
+			rx = ry
+		}
+		if rx > w * 0.5 {
+			rx = w * 0.5
+		}
+		if ry > h * 0.5 {
+			ry = h * 0.5
+		}
+		if rx > 0.0 && ry > 0.0 {
+			return .Ok([
+				.MoveTo(x + rx, y),
+				.LineTo(x + w - rx, y),
+				.ArcTo(rx, ry, 0.0, false, true, x + w, y + ry),
+				.LineTo(x + w, y + h - ry),
+				.ArcTo(rx, ry, 0.0, false, true, x + w - rx, y + h),
+				.LineTo(x + rx, y + h),
+				.ArcTo(rx, ry, 0.0, false, true, x, y + h - ry),
+				.LineTo(x, y + ry),
+				.ArcTo(rx, ry, 0.0, false, true, x + rx, y),
+				.Close,
+			])
+		}
+		return .Ok([.MoveTo(x, y), .LineTo(x + w, y), .LineTo(x + w, y + h), .LineTo(x, y + h), .Close])
+	}
+	if n == 6 && AsciiEqIgnoreCase(tb, "circle") {
+		let cx = el.GetF64Or("cx", 0.0)
+		let cy = el.GetF64Or("cy", 0.0)
+		let r = el.GetF64Or("r", 0.0)
+		if r <= 0.0 {
+			return .Ok([])
+		}
+		return .Ok([
+			.MoveTo(cx - r, cy),
+			.ArcTo(r, r, 0.0, true, true, cx + r, cy),
+			.ArcTo(r, r, 0.0, true, true, cx - r, cy),
+			.Close,
+		])
+	}
+	if n == 7 && AsciiEqIgnoreCase(tb, "ellipse") {
+		let cx = el.GetF64Or("cx", 0.0)
+		let cy = el.GetF64Or("cy", 0.0)
+		let rx = el.GetF64Or("rx", 0.0)
+		let ry = el.GetF64Or("ry", 0.0)
+		if rx <= 0.0 || ry <= 0.0 {
+			return .Ok([])
+		}
+		return .Ok([
+			.MoveTo(cx - rx, cy),
+			.ArcTo(rx, ry, 0.0, true, true, cx + rx, cy),
+			.ArcTo(rx, ry, 0.0, true, true, cx - rx, cy),
+			.Close,
+		])
+	}
+	if n == 4 && AsciiEqIgnoreCase(tb, "line") {
+		return .Ok([
+			.MoveTo(el.GetF64Or("x1", 0.0), el.GetF64Or("y1", 0.0)),
+			.LineTo(el.GetF64Or("x2", 0.0), el.GetF64Or("y2", 0.0)),
+		])
+	}
+	let isPoly = n == 7 && AsciiEqIgnoreCase(tb, "polygon")
+	if isPoly || (n == 8 && AsciiEqIgnoreCase(tb, "polyline")) {
+		let nums = ParseSvgNumberList(el.GetAttrOr("points", ""))
+		let cmds = List[PathCmd].WithCapacity(nums.Len() / 2 + 1)
+		var i: I64 = 0
+		for i + 1 < nums.Len() {
+			if i == 0 {
+				cmds.Push(.MoveTo(nums[i], nums[i + 1]))
+			} else {
+				cmds.Push(.LineTo(nums[i], nums[i + 1]))
+			}
+			i += 2
+		}
+		if isPoly && cmds.Len() >= 2 {
+			cmds.Push(.Close)
+		}
+		return .Ok(cmds)
+	}
+	.Ok([])
+}
+
+/// Fast path for axis-aligned solid-color `<rect>` (no rounded corners, no rotation/skew, no gradient),
+/// matching `FillSubpaths` scanline pixel coverage while delegating directly to `draw2d` SIMD rect fill.
+fun TryRenderAxisAlignedRect(
+	el: SvgElement,
+	mat: Affine2D,
+	fillStr: String,
+	strokeStr: String,
+	strokeW: F64,
+	fillOp: F64,
+	strokeOp: F64,
+	var surf: draw2d.CanvasRgba,
+	w: I64,
+	h: I64,
+) -> Bool ! SvgError {
+	if mat.b != 0.0 || mat.c != 0.0 {
+		return .Ok(false)
+	}
+	if !IsNonePaint(fillStr) && ExtractGradientId(fillStr).IsSome() {
+		return .Ok(false)
+	}
+	var rx = 0.0
+	var ry = 0.0
+	var hasRy = false
+	var x = 0.0
+	var y = 0.0
+	var rw = 0.0
+	var rh = 0.0
+	var ai: I64 = 0
+	let aLen = el.attrs.Len()
+	for ai < aLen {
+		let a = el.attrs[ai]
+		let al = a.name.Len()
+		if al == 1 {
+			if a.name == "x" {
+				if let .Some(v) = ParseFirstSvgNumber(a.value) {
+					x = v
+				}
+			} else if a.name == "y" {
+				if let .Some(v) = ParseFirstSvgNumber(a.value) {
+					y = v
+				}
+			}
+		} else if al == 2 {
+			if a.name == "rx" {
+				if let .Some(v) = ParseFirstSvgNumber(a.value) {
+					rx = v
+				}
+			} else if a.name == "ry" {
+				if let .Some(v) = ParseFirstSvgNumber(a.value) {
+					ry = v
+					hasRy = true
+				}
+			}
+		} else if al == 5 && a.name == "width" {
+			if let .Some(v) = ParseFirstSvgNumber(a.value) {
+				rw = v
+			}
+		} else if al == 6 && a.name == "height" {
+			if let .Some(v) = ParseFirstSvgNumber(a.value) {
+				rh = v
+			}
+		}
+		ai += 1
+	}
+	if !hasRy {
+		ry = rx
+	}
+	if rx > 0.0 || ry > 0.0 {
+		return .Ok(false)
+	}
+	if rw <= 0.0 || rh <= 0.0 {
+		return .Ok(true)
+	}
+	let p0 = mat.Apply(x, y)
+	let p1 = mat.Apply(x + rw, y + rh)
+	let minX = if p0.x <= p1.x { p0.x } else { p1.x }
+	let maxX = if p0.x <= p1.x { p1.x } else { p0.x }
+	let minY = if p0.y <= p1.y { p0.y } else { p1.y }
+	let maxY = if p0.y <= p1.y { p1.y } else { p0.y }
+
+	if !IsNonePaint(fillStr) {
+		if let .Some(fillCol) = try ParseSvgColor(fillStr) {
+			let col = ScaleColorAlpha(fillCol, fillOp)
+			let alpha = col & 0xFFu32
+			if alpha > 0u32 {
+				var xStart = if minX + 0.5 > 0.0 {
+					(minX + 0.5) as I64
+				} else {
+					0
+				}
+				var xEnd = if maxX + 0.5 > 0.0 {
+					(maxX + 0.5) as I64
+				} else {
+					0
+				}
+				if xStart > w {
+					xStart = w
+				}
+				if xEnd > w {
+					xEnd = w
+				}
+				var yStart = if minY > 0.0 { minY as I64 } else { 0 }
+				for yStart < h && yStart as F64 + 0.5 < minY {
+					yStart += 1
+				}
+				var yEnd = if maxY + 1.0 > 0.0 {
+					(maxY + 1.0) as I64
+				} else {
+					0
+				}
+				if yEnd > h {
+					yEnd = h
+				}
+				for yEnd > yStart && (yEnd - 1) as F64 + 0.5 >= maxY {
+					yEnd -= 1
+				}
+				let fw = xEnd - xStart
+				let fh = yEnd - yStart
+				if fw > 0 && fh > 0 {
+					if alpha == 0xFFu32 {
+						surf.FillRect(xStart, yStart, fw, fh, col)
+					} else {
+						surf.BlendRect(xStart, yStart, fw, fh, col)
+					}
+				}
+			}
+		}
+	}
+	if !IsNonePaint(strokeStr) {
+		if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
+			let col = ScaleColorAlpha(strokeCol, strokeOp)
+			if (col & 0xFFu32) > 0u32 {
+				let thick = strokeW * ((AbsF64(mat.a) + AbsF64(mat.d)) * 0.5)
+				let t = if thick < 1.0 { 1.0 } else { thick }
+				surf.DrawLineAA(p0.x, p0.y, p1.x, p0.y, t, col)
+				surf.DrawLineAA(p1.x, p0.y, p1.x, p1.y, t, col)
+				surf.DrawLineAA(p1.x, p1.y, p0.x, p1.y, t, col)
+				surf.DrawLineAA(p0.x, p1.y, p0.x, p0.y, t, col)
+			}
+		}
+	}
+	.Ok(true)
+}
+
+/// Zero-allocation fast path for stroking straight-line `<path>` (`M/m/L/l/H/h/V/v/Z/z`) directly onto `surf`.
+/// Returns `Ok(false)` without drawing if the path contains curves/arcs or exceeds 32 commands.
+fun TryStrokeLinearPathFast(
+	d: String,
+	mat: Affine2D,
+	var surf: draw2d.CanvasRgba,
+	color: U32,
+	strokeW: F64,
+) -> Bool ! SvgError {
+	let bs = d.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Ok(true)
+	}
+	var segX0: Array[F64, 16] = Array[F64, 16].Zero()
+	var segY0: Array[F64, 16] = Array[F64, 16].Zero()
+	var segX1: Array[F64, 16] = Array[F64, 16].Zero()
+	var segY1: Array[F64, 16] = Array[F64, 16].Zero()
+	var segCount: I64 = 0
+	var i: I64 = 0
+	var cmd: U8 = 0u8
+	var curX = 0.0
+	var curY = 0.0
+	var startX = 0.0
+	var startY = 0.0
+	var curPt = Pt2{ x: 0.0; y: 0.0 }
+	var startPt = Pt2{ x: 0.0; y: 0.0 }
+	var subPts: I64 = 0
+
+	for {
+		i = SkipSep(bs, i)
+		if i >= n {
+			break
+		}
+		if IsCmdByte(bs[i]) {
+			cmd = bs[i]
+			i += 1
+		} else if cmd == 0u8 {
+			return .Err(PathErr("path data must begin with a command"))
+		}
+		if cmd == b'M' || cmd == b'm' {
+			let r1 = try RequirePathNum(bs, i, "M missing x")
+			let r2 = try RequirePathNum(bs, r1.next, "M missing y")
+			let x = if cmd == b'm' { curX + r1.val } else { r1.val }
+			let y = if cmd == b'm' { curY + r2.val } else { r2.val }
+			curX = x
+			curY = y
+			startX = x
+			startY = y
+			curPt = mat.Apply(x, y)
+			startPt = curPt
+			subPts = 1
+			cmd = if cmd == b'm' { b'l' } else { b'L' }
+			i = r2.next
+		} else if cmd == b'L' || cmd == b'l' || cmd == b'H' || cmd == b'h' || cmd == b'V' || cmd == b'v' {
+			if segCount >= 16 {
+				return .Ok(false)
+			}
+			var nx = curX
+			var ny = curY
+			if cmd == b'L' || cmd == b'l' {
+				let r1 = try RequirePathNum(bs, i, "L missing x")
+				let r2 = try RequirePathNum(bs, r1.next, "L missing y")
+				nx = if cmd == b'l' { curX + r1.val } else { r1.val }
+				ny = if cmd == b'l' { curY + r2.val } else { r2.val }
+				i = r2.next
+			} else if cmd == b'H' || cmd == b'h' {
+				let r1 = try RequirePathNum(bs, i, "H missing x")
+				nx = if cmd == b'h' { curX + r1.val } else { r1.val }
+				i = r1.next
+			} else {
+				let r1 = try RequirePathNum(bs, i, "V missing y")
+				ny = if cmd == b'v' { curY + r1.val } else { r1.val }
+				i = r1.next
+			}
+			if subPts == 0 {
+				curPt = mat.Apply(curX, curY)
+				startPt = curPt
+				subPts = 1
+			}
+			let nextPt = mat.Apply(nx, ny)
+			segX0[segCount] = curPt.x
+			segY0[segCount] = curPt.y
+			segX1[segCount] = nextPt.x
+			segY1[segCount] = nextPt.y
+			segCount += 1
+			curPt = nextPt
+			curX = nx
+			curY = ny
+			subPts += 1
+		} else if cmd == b'Z' || cmd == b'z' {
+			if subPts >= 2 {
+				if segCount >= 32 {
+					return .Ok(false)
+				}
+				segX0[segCount] = curPt.x
+				segY0[segCount] = curPt.y
+				segX1[segCount] = startPt.x
+				segY1[segCount] = startPt.y
+				segCount += 1
+			}
+			subPts = 0
+			curX = startX
+			curY = startY
+			cmd = 0u8
+		} else {
+			return .Ok(false)
+		}
+	}
+	if (color & 0xFFu32) == 0u32 {
+		return .Ok(true)
+	}
+	let thick = if strokeW < 1.0 { 1.0 } else { strokeW }
+	var k: I64 = 0
+	for k < segCount {
+		surf.DrawLineAA(segX0[k], segY0[k], segX1[k], segY1[k], thick, color)
+		k += 1
+	}
+	.Ok(true)
+}

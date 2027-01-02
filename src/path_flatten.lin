@@ -1,0 +1,323 @@
+//! Curve and elliptical arc flattening into transformed polyline `Subpath`s.
+
+import core.math
+
+@Inline
+@NoGC
+fun AbsF64(v: F64) -> F64 {
+	if v < 0.0 { -v } else { v }
+}
+
+/// Flattens a cubic Bezier using exact-power-of-2 (1/16) forward differencing
+/// directly in transformed coordinates (zero per-step `mat.Apply` or multiplications).
+fun FlattenCubic(
+	x0: F64,
+	y0: F64,
+	x1: F64,
+	y1: F64,
+	x2: F64,
+	y2: F64,
+	x3: F64,
+	y3: F64,
+	mat: Affine2D,
+	dst: List[Pt2],
+) {
+	let p0 = mat.Apply(x0, y0)
+	let p1 = mat.Apply(x1, y1)
+	let p2 = mat.Apply(x2, y2)
+	let p3 = mat.Apply(x3, y3)
+
+	let ax = -p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x
+	let bx = 3.0 * p0.x - 6.0 * p1.x + 3.0 * p2.x
+	let cx = 3.0 * (p1.x - p0.x)
+	let ay = -p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y
+	let by = 3.0 * p0.y - 6.0 * p1.y + 3.0 * p2.y
+	let cy = 3.0 * (p1.y - p0.y)
+
+	let dt = 0.0625
+	let dt2 = 0.00390625
+	let dt3 = 0.000244140625
+
+	var x = p0.x
+	var dx = ax * dt3 + bx * dt2 + cx * dt
+	var ddx = 6.0 * ax * dt3 + 2.0 * bx * dt2
+	let dddx = 6.0 * ax * dt3
+
+	var y = p0.y
+	var dy = ay * dt3 + by * dt2 + cy * dt
+	var ddy = 6.0 * ay * dt3 + 2.0 * by * dt2
+	let dddy = 6.0 * ay * dt3
+
+	var k: I64 = 1
+	for k < 16 {
+		x += dx
+		dx += ddx
+		ddx += dddx
+		y += dy
+		dy += ddy
+		ddy += dddy
+		dst.Push(Pt2{ x: x; y: y })
+		k += 1
+	}
+	dst.Push(p3)
+}
+
+/// Flattens a quadratic Bezier using forward differencing directly in transformed coordinates.
+fun FlattenQuad(x0: F64, y0: F64, x1: F64, y1: F64, x2: F64, y2: F64, mat: Affine2D, dst: List[Pt2]) {
+	let p0 = mat.Apply(x0, y0)
+	let p1 = mat.Apply(x1, y1)
+	let p2 = mat.Apply(x2, y2)
+
+	let ax = p0.x - 2.0 * p1.x + p2.x
+	let bx = 2.0 * (p1.x - p0.x)
+	let ay = p0.y - 2.0 * p1.y + p2.y
+	let by = 2.0 * (p1.y - p0.y)
+
+	let dt = 1.0 / 12.0
+	let dt2 = dt * dt
+
+	var x = p0.x
+	var dx = ax * dt2 + bx * dt
+	let ddx = 2.0 * ax * dt2
+
+	var y = p0.y
+	var dy = ay * dt2 + by * dt
+	let ddy = 2.0 * ay * dt2
+
+	var k: I64 = 1
+	for k < 12 {
+		x += dx
+		dx += ddx
+		y += dy
+		dy += ddy
+		dst.Push(Pt2{ x: x; y: y })
+		k += 1
+	}
+	dst.Push(p2)
+}
+
+/// Flattens an SVG elliptical arc using incremental angle rotation with pre-transformed basis vectors.
+fun FlattenArc(
+	x1: F64,
+	y1: F64,
+	rxIn: F64,
+	ryIn: F64,
+	phiDeg: F64,
+	largeArc: Bool,
+	sweep: Bool,
+	x2: F64,
+	y2: F64,
+	mat: Affine2D,
+	dst: List[Pt2],
+) {
+	var rx = AbsF64(rxIn)
+	var ry = AbsF64(ryIn)
+	if rx < 1e-6 || ry < 1e-6 {
+		dst.Push(mat.Apply(x2, y2))
+		return
+	}
+	let phi = phiDeg * 3.141592653589793 / 180.0
+	let cosPhi = math.Cos(phi)
+	let sinPhi = math.Sin(phi)
+	let dx = (x1 - x2) * 0.5
+	let dy = (y1 - y2) * 0.5
+	let x1p = cosPhi * dx + sinPhi * dy
+	let y1p = -sinPhi * dx + cosPhi * dy
+	let rxSq = rx * rx
+	let rySq = ry * ry
+	let x1pSq = x1p * x1p
+	let y1pSq = y1p * y1p
+	let lam = x1pSq / rxSq + y1pSq / rySq
+	if lam > 1.0 {
+		let s = math.Sqrt(lam)
+		rx = rx * s
+		ry = ry * s
+	}
+	let rx2 = rx * rx
+	let ry2 = ry * ry
+	var num = rx2 * ry2 - rx2 * y1pSq - ry2 * x1pSq
+	let den = rx2 * y1pSq + ry2 * x1pSq
+	if num < 0.0 {
+		num = 0.0
+	}
+	let coefMag = if den > 1e-12 {
+		math.Sqrt(num / den)
+	} else {
+		0.0
+	}
+	let coef = if largeArc == sweep { -coefMag } else { coefMag }
+	let cxp = coef * (rx * y1p / ry)
+	let cyp = coef * -(ry * x1p / rx)
+	let cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5
+	let cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5
+
+	let ux = (x1p - cxp) / rx
+	let uy = (y1p - cyp) / ry
+	let vx = (-x1p - cxp) / rx
+	let vy = (-y1p - cyp) / ry
+	let theta1 = math.Atan2(uy, ux)
+	var dTheta = math.Atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+	if !sweep && dTheta > 0.0 {
+		dTheta -= 6.283185307179586
+	} else if sweep && dTheta < 0.0 {
+		dTheta += 6.283185307179586
+	}
+	var segs = (AbsF64(dTheta) / 0.261799 + 1.0) as I64
+	if segs < 4 {
+		segs = 4
+	}
+	if segs > 64 {
+		segs = 64
+	}
+	// Pre-transform ellipse center & basis vectors so each step skips `mat.Apply`.
+	let center = mat.Apply(cx, cy)
+	let cosPhiRx = cosPhi * rx
+	let sinPhiRx = sinPhi * rx
+	let sinPhiRy = sinPhi * ry
+	let cosPhiRy = cosPhi * ry
+	let mCosX = mat.a * cosPhiRx + mat.c * sinPhiRx
+	let mCosY = mat.b * cosPhiRx + mat.d * sinPhiRx
+	let mSinX = -mat.a * sinPhiRy + mat.c * cosPhiRy
+	let mSinY = -mat.b * sinPhiRy + mat.d * cosPhiRy
+
+	let step = dTheta / segs as F64
+	let cosStep = math.Cos(step)
+	let sinStep = math.Sin(step)
+	var cosA = math.Cos(theta1)
+	var sinA = math.Sin(theta1)
+	var k: I64 = 1
+	for k <= segs {
+		let nextCos = cosA * cosStep - sinA * sinStep
+		let nextSin = sinA * cosStep + cosA * sinStep
+		cosA = nextCos
+		sinA = nextSin
+		dst.Push(Pt2{
+			x: center.x + mCosX * cosA + mSinX * sinA
+			y: center.y + mCosY * cosA + mSinY * sinA
+		})
+		k += 1
+	}
+}
+
+/// Estimates flattened point capacity for the subpath starting at `cmds[startIdx]`.
+fun EstimateSubpathCap(cmds: List[PathCmd], startIdx: I64) -> I64 {
+	var cap: I64 = 2
+	var i = startIdx
+	let n = cmds.Len()
+	for i < n {
+		match cmds[i] {
+			.MoveTo(_, _) => {
+				if i > startIdx {
+					break
+				}
+				cap += 1
+			}
+			.LineTo(_, _) => cap += 1
+			.CubicTo(_, _, _, _, _, _) => cap += 16
+			.QuadTo(_, _, _, _) => cap += 12
+			.ArcTo(_, _, _, _, _, _, _) => cap += 16
+			.Close => break
+		}
+		i += 1
+	}
+	cap
+}
+
+/// Flattens `cmds` transformed by `mat` and appends polyline `Subpath`s into `dst`.
+pub fun FlattenPathInto(cmds: List[PathCmd], mat: Affine2D, dst: List[Subpath]) {
+	let n = cmds.Len()
+	if n == 0 {
+		return
+	}
+	var curPts: List[Pt2] = []
+	var hasBuf = false
+	var curX = 0.0
+	var curY = 0.0
+	var startX = 0.0
+	var startY = 0.0
+
+	var i: I64 = 0
+	for i < n {
+		match cmds[i] {
+			.MoveTo(x, y) => {
+				if hasBuf && curPts.Len() > 0 {
+					dst.Push(Subpath{ pts: curPts; closed: false })
+				}
+				curPts = List[Pt2].WithCapacity(EstimateSubpathCap(cmds, i))
+				hasBuf = true
+				curPts.Push(mat.Apply(x, y))
+				curX = x
+				curY = y
+				startX = x
+				startY = y
+			}
+			.LineTo(x, y) => {
+				if !hasBuf {
+					curPts = List[Pt2].WithCapacity(EstimateSubpathCap(cmds, i))
+					hasBuf = true
+				}
+				if curPts.Len() == 0 {
+					curPts.Push(mat.Apply(curX, curY))
+				}
+				curPts.Push(mat.Apply(x, y))
+				curX = x
+				curY = y
+			}
+			.CubicTo(x1, y1, x2, y2, x, y) => {
+				if !hasBuf {
+					curPts = List[Pt2].WithCapacity(EstimateSubpathCap(cmds, i))
+					hasBuf = true
+				}
+				if curPts.Len() == 0 {
+					curPts.Push(mat.Apply(curX, curY))
+				}
+				FlattenCubic(curX, curY, x1, y1, x2, y2, x, y, mat, curPts)
+				curX = x
+				curY = y
+			}
+			.QuadTo(x1, y1, x, y) => {
+				if !hasBuf {
+					curPts = List[Pt2].WithCapacity(EstimateSubpathCap(cmds, i))
+					hasBuf = true
+				}
+				if curPts.Len() == 0 {
+					curPts.Push(mat.Apply(curX, curY))
+				}
+				FlattenQuad(curX, curY, x1, y1, x, y, mat, curPts)
+				curX = x
+				curY = y
+			}
+			.ArcTo(rx, ry, rot, largeArc, sweep, x, y) => {
+				if !hasBuf {
+					curPts = List[Pt2].WithCapacity(EstimateSubpathCap(cmds, i))
+					hasBuf = true
+				}
+				if curPts.Len() == 0 {
+					curPts.Push(mat.Apply(curX, curY))
+				}
+				FlattenArc(curX, curY, rx, ry, rot, largeArc, sweep, x, y, mat, curPts)
+				curX = x
+				curY = y
+			}
+			.Close => {
+				if hasBuf && curPts.Len() > 0 {
+					dst.Push(Subpath{ pts: curPts; closed: true })
+					hasBuf = false
+				}
+				curX = startX
+				curY = startY
+			}
+		}
+		i += 1
+	}
+	if hasBuf && curPts.Len() > 0 {
+		dst.Push(Subpath{ pts: curPts; closed: false })
+	}
+}
+
+/// Flattens `cmds` transformed by `mat` into polyline `Subpath`s ready for rendering.
+pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
+	let out = List[Subpath].WithCapacity(4)
+	FlattenPathInto(cmds, mat, out)
+	out
+}

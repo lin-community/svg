@@ -1,0 +1,214 @@
+//! XML escaping and SVG DOM serialization (`EscapeXml`, `SvgDocument.ToSvg*`).
+
+// Non-zero for XML special characters: '"' (34), '&' (38), '\'' (39), '<' (60), '>' (62).
+const XML_ESC_LUT: Slice[U8] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+	1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@Cold
+fun AppendXmlEntitySb(sb: StringBuilder, b: U8) {
+	if b == b'&' {
+		sb.Append("&amp;")
+	} else if b == b'<' {
+		sb.Append("&lt;")
+	} else if b == b'>' {
+		sb.Append("&gt;")
+	} else if b == b'"' {
+		sb.Append("&quot;")
+	} else {
+		sb.Append("&#39;")
+	}
+}
+
+@Cold
+fun AppendXmlEntityBytes(dst: List[U8], b: U8) {
+	if b == b'&' {
+		dst.AppendSlice("&amp;".Bytes())
+	} else if b == b'<' {
+		dst.AppendSlice("&lt;".Bytes())
+	} else if b == b'>' {
+		dst.AppendSlice("&gt;".Bytes())
+	} else if b == b'"' {
+		dst.AppendSlice("&quot;".Bytes())
+	} else {
+		dst.AppendSlice("&#39;".Bytes())
+	}
+}
+
+/// Appends XML-escaped text (`&`, `<`, `>`, `"`, `'`) directly into `sb` using bulk slice copies.
+fun AppendEscapedXml(sb: StringBuilder, s: String) {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var runStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if XML_ESC_LUT[b as I64] != 0u8 {
+			if i > runStart {
+				sb.Append(s[runStart..i])
+			}
+			AppendXmlEntitySb(sb, b)
+			runStart = i + 1
+		}
+		i += 1
+	}
+	if runStart < n {
+		sb.Append(s[runStart..n])
+	}
+}
+
+/// Appends XML-escaped bytes (`&`, `<`, `>`, `"`, `'`) directly into `dst` using bulk slice copies.
+fun AppendEscapedXmlBytes(dst: List[U8], bs: Slice[U8]) {
+	let n = bs.Len()
+	var runStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if XML_ESC_LUT[b as I64] != 0u8 {
+			if i > runStart {
+				dst.AppendSlice(bs[runStart..i])
+			}
+			AppendXmlEntityBytes(dst, b)
+			runStart = i + 1
+		}
+		i += 1
+	}
+	if runStart < n {
+		dst.AppendSlice(bs[runStart..n])
+	}
+}
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) for safe attribute & text output.
+/// Returns `s` directly with zero allocations when no escaping is needed.
+pub fun EscapeXml(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		if XML_ESC_LUT[bs[i] as I64] != 0u8 {
+			let sb = StringBuilder.WithCapacity(n + 8)
+			AppendEscapedXml(sb, s)
+			return sb.Build()
+		}
+		i += 1
+	}
+	s
+}
+
+fun SerializeElement(el: SvgElement, sb: StringBuilder, enforceSafe: Bool) {
+	if !IsValidXmlName(el.tag) || (enforceSafe && IsForbiddenTag(el.tag)) {
+		return
+	}
+	sb.AppendByte(b'<')
+	sb.Append(el.tag)
+	var ai: I64 = 0
+	for ai < el.attrs.Len() {
+		let a = el.attrs[ai]
+		if IsValidXmlName(a.name) && (!enforceSafe || !IsUnsafeAttr(a.name, a.value)) {
+			sb.AppendByte(b' ')
+			sb.Append(a.name)
+			sb.Append("=\"")
+			AppendEscapedXml(sb, a.value)
+			sb.AppendByte(b'"')
+		}
+		ai += 1
+	}
+	if el.children.Len() == 0 && el.text.Len() == 0 {
+		sb.Append("/>")
+		return
+	}
+	sb.AppendByte(b'>')
+	if el.text.Len() > 0 {
+		AppendEscapedXml(sb, el.text)
+	}
+	var ci: I64 = 0
+	for ci < el.children.Len() {
+		SerializeElement(el.children[ci], sb, enforceSafe)
+		ci += 1
+	}
+	sb.Append("</")
+	sb.Append(el.tag)
+	sb.AppendByte(b'>')
+}
+
+fun SerializeElementBytes(el: SvgElement, dst: List[U8], enforceSafe: Bool) {
+	if !IsValidXmlName(el.tag) || (enforceSafe && IsForbiddenTag(el.tag)) {
+		return
+	}
+	dst.Push(b'<')
+	dst.AppendSlice(el.tag.Bytes())
+	var ai: I64 = 0
+	for ai < el.attrs.Len() {
+		let a = el.attrs[ai]
+		if IsValidXmlName(a.name) && (!enforceSafe || !IsUnsafeAttr(a.name, a.value)) {
+			dst.Push(b' ')
+			dst.AppendSlice(a.name.Bytes())
+			dst.Push(b'=')
+			dst.Push(b'"')
+			AppendEscapedXmlBytes(dst, a.value.Bytes())
+			dst.Push(b'"')
+		}
+		ai += 1
+	}
+	if el.children.Len() == 0 && el.text.Len() == 0 {
+		dst.Push(b'/')
+		dst.Push(b'>')
+		return
+	}
+	dst.Push(b'>')
+	if el.text.Len() > 0 {
+		AppendEscapedXmlBytes(dst, el.text.Bytes())
+	}
+	var ci: I64 = 0
+	for ci < el.children.Len() {
+		SerializeElementBytes(el.children[ci], dst, enforceSafe)
+		ci += 1
+	}
+	dst.Push(b'<')
+	dst.Push(b'/')
+	dst.AppendSlice(el.tag.Bytes())
+	dst.Push(b'>')
+}
+
+def SvgDocument {
+	/// Serializes this `SvgDocument` back into well-formed SVG XML with strict XML escaping.
+	pub fun ToSvgString(self) -> String {
+		let sb = StringBuilder.WithCapacity(256)
+		SerializeElement(self.root, sb, false)
+		sb.Build()
+	}
+
+	/// Serializes this `SvgDocument` with full XSS/SSRF sanitization enforced on every node and attribute.
+	pub fun ToSafeSvgString(self) -> String {
+		let sb = StringBuilder.WithCapacity(256)
+		SerializeElement(self.root, sb, true)
+		sb.Build()
+	}
+
+	/// Appends serialized SVG XML directly into `dst`, returning bytes appended.
+	pub fun ToSvgInto(self, dst: List[U8]) -> I64 {
+		let startLen = dst.Len()
+		SerializeElementBytes(self.root, dst, false)
+		dst.Len() - startLen
+	}
+
+	/// Appends XSS/SSRF-sanitized SVG XML directly into `dst`, returning bytes appended.
+	pub fun ToSafeSvgInto(self, dst: List[U8]) -> I64 {
+		let startLen = dst.Len()
+		SerializeElementBytes(self.root, dst, true)
+		dst.Len() - startLen
+	}
+}

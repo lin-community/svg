@@ -1,0 +1,207 @@
+//! SVG numeric/hex formatting helpers and fluent `SvgPathBuilder`.
+
+fun AppendSvgNum(sb: StringBuilder, v: F64) {
+	let neg = v < 0.0
+	let av = if neg { -v } else { v }
+	let scaled = (av * 100.0 + 0.5) as I64
+	let whole = scaled / 100
+	let frac = scaled % 100
+	if neg && scaled > 0 {
+		sb.AppendByte(b'-')
+	}
+	sb.AppendI64(whole)
+	if frac > 0 {
+		sb.AppendByte(b'.')
+		if frac < 10 {
+			sb.AppendByte(b'0')
+			sb.AppendI64(frac)
+		} else if frac % 10 == 0 {
+			sb.AppendI64(frac / 10)
+		} else {
+			sb.AppendI64(frac)
+		}
+	}
+}
+
+fun FmtSvgNum(v: F64) -> String {
+	let sb = StringBuilder.WithCapacity(16)
+	AppendSvgNum(sb, v)
+	sb.Build()
+}
+
+@Inline
+@NoGC
+fun HexNib(v: U8) -> U8 {
+	if v < 10u8 {
+		b'0' + v
+	} else {
+		b'a' + (v - 10u8)
+	}
+}
+
+fun RgbaToHex(c: U32) -> String {
+	let r = ((c >> 24u32) & 0xFFu32) as U8
+	let g = ((c >> 16u32) & 0xFFu32) as U8
+	let b = ((c >> 8u32) & 0xFFu32) as U8
+	let a = (c & 0xFFu32) as U8
+	let sb = StringBuilder.WithCapacity(9)
+	sb.AppendByte(b'#')
+	sb.AppendByte(HexNib((r >> 4u8) & 0x0Fu8))
+	sb.AppendByte(HexNib(r & 0x0Fu8))
+	sb.AppendByte(HexNib((g >> 4u8) & 0x0Fu8))
+	sb.AppendByte(HexNib(g & 0x0Fu8))
+	sb.AppendByte(HexNib((b >> 4u8) & 0x0Fu8))
+	sb.AppendByte(HexNib(b & 0x0Fu8))
+	if a < 255u8 {
+		sb.AppendByte(HexNib((a >> 4u8) & 0x0Fu8))
+		sb.AppendByte(HexNib(a & 0x0Fu8))
+	}
+	sb.Build()
+}
+
+/// Fluent SVG Path `d` attribute builder emitting clean deterministic command strings.
+pub struct SvgPathBuilder {
+	sb: StringBuilder
+}
+
+def SvgPathBuilder {
+	/// Starts an empty path builder.
+	pub fun New() -> SvgPathBuilder {
+		SvgPathBuilder{ sb: StringBuilder.WithCapacity(64) }
+	}
+
+	fun Sep(var self) {
+		if self.sb.Len() > 0 {
+			self.sb.AppendByte(b' ')
+		}
+	}
+
+	/// Absolute `M x y`.
+	pub fun MoveTo(var self, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("M ")
+		AppendSvgNum(self.sb, x)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Relative `m dx dy`.
+	pub fun MoveBy(var self, dx: F64, dy: F64) {
+		self.Sep()
+		self.sb.Append("m ")
+		AppendSvgNum(self.sb, dx)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, dy)
+	}
+
+	/// Absolute `L x y`.
+	pub fun LineTo(var self, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("L ")
+		AppendSvgNum(self.sb, x)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Relative `l dx dy`.
+	pub fun LineBy(var self, dx: F64, dy: F64) {
+		self.Sep()
+		self.sb.Append("l ")
+		AppendSvgNum(self.sb, dx)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, dy)
+	}
+
+	/// Absolute horizontal line `H x`.
+	pub fun HLineTo(var self, x: F64) {
+		self.Sep()
+		self.sb.Append("H ")
+		AppendSvgNum(self.sb, x)
+	}
+
+	/// Absolute vertical line `V y`.
+	pub fun VLineTo(var self, y: F64) {
+		self.Sep()
+		self.sb.Append("V ")
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Absolute cubic Bezier `C x1 y1 x2 y2 x y`.
+	pub fun CubicTo(var self, x1: F64, y1: F64, x2: F64, y2: F64, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("C ")
+		AppendSvgNum(self.sb, x1)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y1)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, x2)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y2)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, x)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Absolute smooth cubic Bezier `S x2 y2 x y`.
+	pub fun SmoothCubicTo(var self, x2: F64, y2: F64, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("S ")
+		AppendSvgNum(self.sb, x2)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y2)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, x)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Absolute quadratic Bezier `Q x1 y1 x y`.
+	pub fun QuadTo(var self, x1: F64, y1: F64, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("Q ")
+		AppendSvgNum(self.sb, x1)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y1)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, x)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Absolute smooth quadratic Bezier `T x y`.
+	pub fun SmoothQuadTo(var self, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("T ")
+		AppendSvgNum(self.sb, x)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Absolute elliptical arc `A rx ry rot largeArc sweep x y`.
+	pub fun ArcTo(var self, rx: F64, ry: F64, rotDeg: F64, largeArc: Bool, sweep: Bool, x: F64, y: F64) {
+		self.Sep()
+		self.sb.Append("A ")
+		AppendSvgNum(self.sb, rx)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, ry)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, rotDeg)
+		self.sb.Append(if largeArc { " 1 " } else { " 0 " })
+		self.sb.Append(if sweep { "1 " } else { "0 " })
+		AppendSvgNum(self.sb, x)
+		self.sb.AppendByte(b' ')
+		AppendSvgNum(self.sb, y)
+	}
+
+	/// Closes the current subpath (`Z`).
+	pub fun Close(var self) {
+		self.Sep()
+		self.sb.AppendByte(b'Z')
+	}
+
+	/// Returns the assembled SVG path `d` string.
+	pub fun Build(self) -> String {
+		self.sb.Build()
+	}
+}

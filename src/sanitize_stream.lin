@@ -1,0 +1,209 @@
+//! Streaming zero-DOM SVG XSS/SSRF sanitizer (`SanitizeSvg`, `SanitizeSvgInto`).
+
+import xml
+
+fun AppendPendingText(data: Slice[U8], var inlineBuf: Array[U8, 64], var inlineLen: I64, var overflow: ?List[U8]) {
+	let n = data.Len()
+	if n == 0 {
+		return
+	}
+	match overflow {
+		.Some(buf) => {
+			buf.AppendSlice(data)
+		}
+		.None => {
+			if inlineLen + n <= 64 {
+				var i: I64 = 0
+				for i < n {
+					inlineBuf[inlineLen + i] = data[i]
+					i += 1
+				}
+				inlineLen += n
+				return
+			}
+			let buf = List[U8].WithCapacity(inlineLen + n)
+			if inlineLen > 0 {
+				buf.AppendSlice(inlineBuf[0..inlineLen])
+			}
+			buf.AppendSlice(data)
+			inlineLen = 0
+			overflow = .Some(buf)
+		}
+	}
+}
+
+fun SanitizeSvgStreamAppend(input: Slice[U8], dst: List[U8]) -> Unit ! SvgError {
+	var limits = xml.XmlLimits.Default()
+	limits.maxDepth = MAX_SVG_DEPTH + 4
+	var reader = xml.XmlSliceReader.NewWith(input, limits)
+	// Per-depth open-tag state (indexed by 1-based depth):
+	// 0 = none, 1 = waiting for '>' (no child yet), 2 = waiting for '>' (had stripped child), 3 = emitted '>'.
+	var openState: Array[U8, 72] = Array[U8, 72].Zero()
+	var pendingBuf: Array[U8, 64] = Array[U8, 64].Zero()
+	var pendingLen: I64 = 0
+	var pendingOverflow: ?List[U8] = .None
+	var seenRoot = false
+	var nodeCount: I64 = 0
+	var skipDepth: I64 = 0
+	var inKeptStart = false
+
+	for {
+		let tok = match reader.Next() {
+			.Ok(t) => t
+			.Err(e) => {
+				let kind: SvgErrorKind = match e.kind {
+					.LimitExceeded => .LimitExceeded
+					_ => .XmlParse
+				}
+				return .Err(SvgError.New(kind, e.ToString()))
+			}
+		}
+		match tok.kind {
+			.Eof => break
+			.StartElement => {
+				if skipDepth > 0 {
+					continue
+				}
+				let depth = reader.Depth()
+				if depth - 1 > MAX_SVG_DEPTH {
+					return .Err(SvgError.New(.LimitExceeded, "SVG nesting exceeds MAX_SVG_DEPTH"))
+				}
+				if depth == 1 {
+					seenRoot = true
+					if !IsValidXmlNameSlice(tok.name) || IsForbiddenTagSlice(tok.name) {
+						return .Err(SvgError.New(.UnsafeContent, "SVG root element rejected"))
+					}
+					if !AsciiEqIgnoreCase(tok.name, "svg") {
+						return .Err(SvgError.New(.XmlParse, "root element must be <svg>, got <" + String.FromBytes(tok.name) + ">"))
+					}
+				} else if !IsValidXmlNameSlice(tok.name) || IsForbiddenTagSlice(tok.name) {
+					let pDepth = depth - 1
+					if pDepth < 72 && openState[pDepth] == 1u8 {
+						openState[pDepth] = 2u8
+						pendingLen = 0
+						pendingOverflow = .None
+					}
+					skipDepth = depth
+					continue
+				}
+				if nodeCount >= MAX_SVG_NODES {
+					return .Err(SvgError.New(.LimitExceeded, "SVG element count exceeds MAX_SVG_NODES"))
+				}
+				nodeCount += 1
+				let pDepth = depth - 1
+				if depth > 1 && pDepth < 72 && (openState[pDepth] == 1u8 || openState[pDepth] == 2u8) {
+					dst.Push(b'>')
+					openState[pDepth] = 3u8
+					pendingLen = 0
+					pendingOverflow = .None
+				}
+				dst.Push(b'<')
+				dst.AppendSlice(tok.name)
+				if depth < 72 {
+					openState[depth] = 1u8
+				}
+				pendingLen = 0
+				pendingOverflow = .None
+				inKeptStart = true
+			}
+			.Attribute => {
+				if inKeptStart && skipDepth == 0 && IsValidXmlNameSlice(tok.name) &&
+						!IsUnsafeAttrSlices(tok.name, tok.value) {
+					dst.Push(b' ')
+					dst.AppendSlice(tok.name)
+					dst.Push(b'=')
+					dst.Push(b'"')
+					AppendEscapedXmlBytes(dst, tok.value)
+					dst.Push(b'"')
+				}
+			}
+			.StartElementEnd => {
+				inKeptStart = false
+			}
+			.Text => {
+				let depth = reader.Depth()
+				if skipDepth == 0 && tok.value.Len() > 0 && depth > 0 && depth < 72 && openState[depth] == 1u8 {
+					AppendPendingText(tok.value, var pendingBuf, var pendingLen, var pendingOverflow)
+				}
+			}
+			.Cdata => {
+				let depth = reader.Depth()
+				if skipDepth == 0 && tok.value.Len() > 0 && depth > 0 && depth < 72 && openState[depth] == 1u8 {
+					AppendPendingText(tok.value, var pendingBuf, var pendingLen, var pendingOverflow)
+				}
+			}
+			.EndElement => {
+				let closedDepth = reader.Depth() + 1
+				if skipDepth > 0 {
+					if closedDepth == skipDepth {
+						skipDepth = 0
+					}
+					continue
+				}
+				let st = if closedDepth < 72 {
+					openState[closedDepth]
+				} else {
+					3u8
+				}
+				if closedDepth < 72 {
+					openState[closedDepth] = 0u8
+				}
+				let hasPending = pendingLen > 0 || pendingOverflow.IsSome()
+				if st == 1u8 && hasPending {
+					dst.Push(b'>')
+					match pendingOverflow {
+						.Some(buf) => {
+							AppendEscapedXmlBytes(dst, buf.AsSlice())
+							pendingOverflow = .None
+						}
+						.None => {
+							AppendEscapedXmlBytes(dst, pendingBuf[0..pendingLen])
+							pendingLen = 0
+						}
+					}
+					dst.Push(b'<')
+					dst.Push(b'/')
+					dst.AppendSlice(tok.name)
+					dst.Push(b'>')
+				} else if st == 1u8 || st == 2u8 {
+					pendingLen = 0
+					pendingOverflow = .None
+					dst.Push(b'/')
+					dst.Push(b'>')
+				} else {
+					dst.Push(b'<')
+					dst.Push(b'/')
+					dst.AppendSlice(tok.name)
+					dst.Push(b'>')
+				}
+			}
+			_ => {}
+		}
+	}
+	if !seenRoot {
+		return .Err(SvgError.New(.XmlParse, "SVG document has no root element"))
+	}
+	.Ok(.())
+}
+
+/// Streaming zero-DOM SVG sanitizer: parses and strictly sanitizes untrusted SVG bytes directly
+/// into `dst`, returning bytes appended. Leaves `dst` unchanged on error.
+pub fun SanitizeSvgInto(input: Slice[U8], dst: List[U8]) -> I64 ! SvgError {
+	let startLen = dst.Len()
+	match SanitizeSvgStreamAppend(input, dst) {
+		.Ok(_) => .Ok(dst.Len() - startLen)
+		.Err(e) => {
+			for dst.Len() > startLen {
+				_ = dst.Pop()
+			}
+			.Err(e)
+		}
+	}
+}
+
+/// Parses and strictly sanitizes untrusted SVG markup, returning sanitized XML string.
+pub fun SanitizeSvg(input: String) -> String ! SvgError {
+	let dst = List[U8].WithCapacity(input.Len())
+	_ = try SanitizeSvgStreamAppend(input.Bytes(), dst)
+	.Ok(String.FromBytes(dst.AsSlice()))
+}

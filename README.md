@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin SVG 1.1/Tiny DOM parser and serializer (`v0.1.2`, `Lin >= 0.22.0-rc.1`), built on `lin-community/xml`, with a strict streaming zero-DOM XSS/SSRF sanitizer, full Path `d` command parser (`M/L/H/V/C/S/Q/T/A/Z`), 2D affine transforms, linear/radial gradients, and `draw2d`/`image` RGBA & PNG rasterization.
+Pure-Lin SVG 1.1/Tiny DOM parser and serializer (`v0.1.5`, `Lin >= 0.22.0`), built on `lin-community/xml`, with a strict streaming zero-DOM XSS/SSRF sanitizer, full Path `d` command parser (`M/L/H/V/C/S/Q/T/A/Z`), 2D affine transforms, linear/radial gradients, and `draw2d`/`image` RGBA & PNG rasterization.
 
 ## Features
 
@@ -14,11 +14,11 @@ Pure-Lin SVG 1.1/Tiny DOM parser and serializer (`v0.1.2`, `Lin >= 0.22.0-rc.1`)
 
 ## Installation
 
-Add `svg` to your `lin.toml` (requires `lin = ">=0.22.0-rc.1"`):
+Add `svg` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-"lin-community/svg" = "0.1.2"
+"lin-community/svg" = "0.1.5"
 ```
 
 ## Quick Start
@@ -41,17 +41,17 @@ let cmds = try svg.ParsePathData("M 4 4 L 28 4 A 4 4 0 0 1 28 12 Z")
 
 ## Benchmarks
 
-Measured on `aarch64-macos` with **Lin `0.22.0-rc.1`** (`lin bench --opt speed --samples 5 --time 200ms`, 100% pure Lin, zero `unsafe`, all XSS/SSRF/XML/depth/node limits active):
+Measured on `aarch64-macos` with **Lin `0.22.0`** (`lin bench --opt speed --time 100ms --samples 3`, 100% pure Lin, zero `unsafe`, all XSS/SSRF/XML/depth/node limits active):
 
-| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | B/op (`0.1.1` -> `0.1.2`) | allocs/op (`0.1.1` -> `0.1.2`) |
+| Benchmark | `0.1.4` Baseline | `0.1.5` Optimized | Delta | B/op (`0.1.4` -> `0.1.5`) | allocs/op (`0.1.4` -> `0.1.5`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchSvgParseAndSanitize` | `27.3 us` | **`6.1 us`** | **4.48×** | `7.7 KB` -> **`1.2 KB`** (-84%) | `150` -> **`11`** (-92.7%) |
-| `BenchSvgSanitizeInto` (reusable buffer) | — | **`5.7 us`** (`33.7 MB/s`) | **4.79×** | **`773 B`** | **`8`** |
-| `BenchSvgRasterize32x32` | `31.6 us` | **`13.6 us`** | **2.32×** | `10.1 KB` -> **`9.1 KB`** | `48` -> **`12`** (-75.0%) |
-| `BenchSvgRasterizeIntoCanvas32x32` | — | **`10.5 us`** | **3.01×** | **`1001 B`** (-90%) | **`8`** (-83.3%) |
-| `BenchSvgPathParseAndFlatten` | — | **`5.8 us`** (`16.2 MB/s`) | — | **`4.1 KB`** | **`7`** |
-| `BenchSvgParseColor` | — | **`150.9 ns`** | — | **`0 B`** | **`0`** |
-| `BenchSvgParseTransform` | — | **`774.8 ns`** (`71.4 MB/s`) | — | **`0 B`** | **`0`** |
+| `BenchSvgParseAndSanitize` | `6.7 us` | **`5.4 us`** | **-19.0%** | `1.3 KB` -> **`1.1 KB`** | `11` -> **`9`** |
+| `BenchSvgSanitizeInto` (reusable buffer) | `6.1 us` (`31.8 MB/s`) | **`4.8 us`** (`40.3 MB/s`) | **-20.9%** | `750 B` -> **`653 B`** | `8` -> **`6`** |
+| `BenchSvgRasterize32x32` | `12.4 us` | **`10.0 us`** | **-19.3%** | `9.1 KB` -> **`8.1 KB`** | `12` -> **`4`** |
+| `BenchSvgRasterizeIntoCanvas32x32` | `11.3 us` | **`9.0 us`** | **-20.1%** | `1020 B` -> **`0 B`** | `8` -> **`0`** |
+| `BenchSvgPathParseAndFlatten` | `6.3 us` (`14.8 MB/s`) | **`3.5 us`** (`26.8 MB/s`) | **-44.8%** | `4.1 KB` -> **`1.4 KB`** | `7` -> **`3`** |
+| `BenchSvgParseColor` | `157.6 ns` | **`88.5 ns`** | **-43.9%** | **`0 B`** | **`0`** |
+| `BenchSvgParseTransform` | `602.9 ns` (`91.7 MB/s`) | **`509.1 ns`** (`108.6 MB/s`) | **-15.6%** | **`0 B`** | **`0`** |
 
 ## Cross-Target Support & Scope
 

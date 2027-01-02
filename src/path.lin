@@ -1,7 +1,4 @@
-//! Complete SVG Path `d` command parser (`M/L/H/V/C/S/Q/T/A/Z`, absolute & relative)
-//! with cubic/quadratic Bezier and elliptical arc flattening into polylines.
-
-import core.math
+//! Complete SVG Path `d` command parser (`M/L/H/V/C/S/Q/T/A/Z`, absolute & relative).
 
 /// Normalized absolute SVG path command emitted by `ParsePathData`.
 pub enum PathCmd {
@@ -38,6 +35,7 @@ const PATH_BYTE_CLS: Slice[U8] = [
 ]
 
 @Inline
+@NoGC
 fun SkipSep(bs: Slice[U8], pos: I64) -> I64 {
 	var i = pos
 	let n = bs.Len()
@@ -48,13 +46,9 @@ fun SkipSep(bs: Slice[U8], pos: I64) -> I64 {
 }
 
 @Inline
+@NoGC
 fun IsCmdByte(b: U8) -> Bool {
 	PATH_BYTE_CLS[b as I64] == 2u8
-}
-
-struct NumRead {
-	val: F64
-	next: I64
 }
 
 struct FlagRead {
@@ -62,48 +56,17 @@ struct FlagRead {
 	next: I64
 }
 
+@Inline
 fun ReadPathNumber(bs: Slice[U8], pos: I64) -> ?NumRead {
-	var i = SkipSep(bs, pos)
-	let n = bs.Len()
-	if i >= n || IsCmdByte(bs[i]) {
+	let i = SkipSep(bs, pos)
+	if i >= bs.Len() || IsCmdByte(bs[i]) {
 		return .None
 	}
-	let start = i
-	if bs[i] == b'+' || bs[i] == b'-' {
-		i += 1
-	}
-	var sawDot = false
-	var sawDigit = false
-	for i < n {
-		let c = bs[i]
-		if c >= b'0' && c <= b'9' {
-			sawDigit = true
-			i += 1
-		} else if c == b'.' && !sawDot {
-			sawDot = true
-			i += 1
-		} else {
-			break
-		}
-	}
-	if i < n && (bs[i] == b'e' || bs[i] == b'E') {
-		i += 1
-		if i < n && (bs[i] == b'+' || bs[i] == b'-') {
-			i += 1
-		}
-		for i < n && bs[i] >= b'0' && bs[i] <= b'9' {
-			i += 1
-		}
-	}
-	if !sawDigit {
-		return .None
-	}
-	match ParseSvgF64Slice(bs, start, i) {
-		.Some(v) => .Some(NumRead{ val: v; next: i })
-		.None => .None
-	}
+	ScanSvgNumberAt(bs, i)
 }
 
+@Inline
+@NoGC
 fun ReadArcFlag(bs: Slice[U8], pos: I64) -> ?FlagRead {
 	let i = SkipSep(bs, pos)
 	if i >= bs.Len() {
@@ -116,6 +79,260 @@ fun ReadArcFlag(bs: Slice[U8], pos: I64) -> ?FlagRead {
 		return .Some(FlagRead{ val: true; next: i + 1 })
 	}
 	.None
+}
+
+@Cold
+fun PathErr(msg: String) -> SvgError {
+	SvgError.New(.InvalidPath, msg)
+}
+
+@Inline
+fun RequirePathNum(bs: Slice[U8], pos: I64, msg: String) -> NumRead ! SvgError {
+	match ReadPathNumber(bs, pos) {
+		.Some(p) => .Ok(p)
+		.None => .Err(PathErr(msg))
+	}
+}
+
+@Inline
+fun RequireArcFlag(bs: Slice[U8], pos: I64, msg: String) -> FlagRead ! SvgError {
+	match ReadArcFlag(bs, pos) {
+		.Some(p) => .Ok(p)
+		.None => .Err(PathErr(msg))
+	}
+}
+
+struct PathParseState {
+	curX: F64
+	curY: F64
+	startX: F64
+	startY: F64
+	lastCtrlX: F64
+	lastCtrlY: F64
+	lastCmd: U8
+}
+
+fun ParseCubicOrSmooth(bs: Slice[U8], pos: I64, cmd: U8, var st: PathParseState, out: List[PathCmd]) -> I64 ! SvgError {
+	if cmd == b'C' || cmd == b'c' {
+		let r1 = try RequirePathNum(bs, pos, "C missing x1")
+		let r2 = try RequirePathNum(bs, r1.next, "C missing y1")
+		let r3 = try RequirePathNum(bs, r2.next, "C missing x2")
+		let r4 = try RequirePathNum(bs, r3.next, "C missing y2")
+		let r5 = try RequirePathNum(bs, r4.next, "C missing x")
+		let r6 = try RequirePathNum(bs, r5.next, "C missing y")
+		let isRel = cmd == b'c'
+		let x1 = if isRel { st.curX + r1.val } else { r1.val }
+		let y1 = if isRel { st.curY + r2.val } else { r2.val }
+		let x2 = if isRel { st.curX + r3.val } else { r3.val }
+		let y2 = if isRel { st.curY + r4.val } else { r4.val }
+		let x = if isRel { st.curX + r5.val } else { r5.val }
+		let y = if isRel { st.curY + r6.val } else { r6.val }
+		out.Push(.CubicTo(x1, y1, x2, y2, x, y))
+		st.lastCtrlX = x2
+		st.lastCtrlY = y2
+		st.curX = x
+		st.curY = y
+		st.lastCmd = cmd
+		return .Ok(r6.next)
+	}
+	let r1 = try RequirePathNum(bs, pos, "S missing x2")
+	let r2 = try RequirePathNum(bs, r1.next, "S missing y2")
+	let r3 = try RequirePathNum(bs, r2.next, "S missing x")
+	let r4 = try RequirePathNum(bs, r3.next, "S missing y")
+	let reflect = st.lastCmd == b'C' || st.lastCmd == b'c' || st.lastCmd == b'S' || st.lastCmd == b's'
+	let x1 = if reflect {
+		2.0 * st.curX - st.lastCtrlX
+	} else {
+		st.curX
+	}
+	let y1 = if reflect {
+		2.0 * st.curY - st.lastCtrlY
+	} else {
+		st.curY
+	}
+	let isRel = cmd == b's'
+	let x2 = if isRel { st.curX + r1.val } else { r1.val }
+	let y2 = if isRel { st.curY + r2.val } else { r2.val }
+	let x = if isRel { st.curX + r3.val } else { r3.val }
+	let y = if isRel { st.curY + r4.val } else { r4.val }
+	out.Push(.CubicTo(x1, y1, x2, y2, x, y))
+	st.lastCtrlX = x2
+	st.lastCtrlY = y2
+	st.curX = x
+	st.curY = y
+	st.lastCmd = cmd
+	.Ok(r4.next)
+}
+
+fun ParseQuadOrSmooth(bs: Slice[U8], pos: I64, cmd: U8, var st: PathParseState, out: List[PathCmd]) -> I64 ! SvgError {
+	if cmd == b'Q' || cmd == b'q' {
+		let r1 = try RequirePathNum(bs, pos, "Q missing x1")
+		let r2 = try RequirePathNum(bs, r1.next, "Q missing y1")
+		let r3 = try RequirePathNum(bs, r2.next, "Q missing x")
+		let r4 = try RequirePathNum(bs, r3.next, "Q missing y")
+		let isRel = cmd == b'q'
+		let x1 = if isRel { st.curX + r1.val } else { r1.val }
+		let y1 = if isRel { st.curY + r2.val } else { r2.val }
+		let x = if isRel { st.curX + r3.val } else { r3.val }
+		let y = if isRel { st.curY + r4.val } else { r4.val }
+		out.Push(.QuadTo(x1, y1, x, y))
+		st.lastCtrlX = x1
+		st.lastCtrlY = y1
+		st.curX = x
+		st.curY = y
+		st.lastCmd = cmd
+		return .Ok(r4.next)
+	}
+	let r1 = try RequirePathNum(bs, pos, "T missing x")
+	let r2 = try RequirePathNum(bs, r1.next, "T missing y")
+	let reflect = st.lastCmd == b'Q' || st.lastCmd == b'q' || st.lastCmd == b'T' || st.lastCmd == b't'
+	let x1 = if reflect {
+		2.0 * st.curX - st.lastCtrlX
+	} else {
+		st.curX
+	}
+	let y1 = if reflect {
+		2.0 * st.curY - st.lastCtrlY
+	} else {
+		st.curY
+	}
+	let isRel = cmd == b't'
+	let x = if isRel { st.curX + r1.val } else { r1.val }
+	let y = if isRel { st.curY + r2.val } else { r2.val }
+	out.Push(.QuadTo(x1, y1, x, y))
+	st.lastCtrlX = x1
+	st.lastCtrlY = y1
+	st.curX = x
+	st.curY = y
+	st.lastCmd = cmd
+	.Ok(r2.next)
+}
+
+fun ParseArcCmd(bs: Slice[U8], pos: I64, cmd: U8, var st: PathParseState, out: List[PathCmd]) -> I64 ! SvgError {
+	let r1 = try RequirePathNum(bs, pos, "A missing rx")
+	let r2 = try RequirePathNum(bs, r1.next, "A missing ry")
+	let r3 = try RequirePathNum(bs, r2.next, "A missing rot")
+	let r4 = try RequireArcFlag(bs, r3.next, "A missing large-arc")
+	let r5 = try RequireArcFlag(bs, r4.next, "A missing sweep")
+	let r6 = try RequirePathNum(bs, r5.next, "A missing x")
+	let r7 = try RequirePathNum(bs, r6.next, "A missing y")
+	let isRel = cmd == b'a'
+	let x = if isRel { st.curX + r6.val } else { r6.val }
+	let y = if isRel { st.curY + r7.val } else { r7.val }
+	out.Push(.ArcTo(r1.val, r2.val, r3.val, r4.val, r5.val, x, y))
+	st.curX = x
+	st.curY = y
+	st.lastCmd = cmd
+	.Ok(r7.next)
+}
+
+fun ParsePathDataAppend(bs: Slice[U8], out: List[PathCmd], startLen: I64) -> I64 ! SvgError {
+	let n = bs.Len()
+	var i: I64 = 0
+	var cmd: U8 = 0u8
+	var st = PathParseState{
+		curX: 0.0
+		curY: 0.0
+		startX: 0.0
+		startY: 0.0
+		lastCtrlX: 0.0
+		lastCtrlY: 0.0
+		lastCmd: 0u8
+	}
+
+	for {
+		i = SkipSep(bs, i)
+		if i >= n {
+			break
+		}
+		if out.Len() - startLen >= MAX_PATH_COMMANDS {
+			return .Err(SvgError.New(.LimitExceeded, "path command count exceeds MAX_PATH_COMMANDS"))
+		}
+		if IsCmdByte(bs[i]) {
+			cmd = bs[i]
+			i += 1
+		} else if cmd == 0u8 {
+			return .Err(PathErr("path data must begin with a command"))
+		}
+
+		if cmd == b'Z' || cmd == b'z' {
+			out.Push(.Close)
+			st.curX = st.startX
+			st.curY = st.startY
+			st.lastCmd = cmd
+			cmd = 0u8
+		} else if cmd == b'M' || cmd == b'm' {
+			let r1 = try RequirePathNum(bs, i, "M missing x")
+			let r2 = try RequirePathNum(bs, r1.next, "M missing y")
+			let x = if cmd == b'm' {
+				st.curX + r1.val
+			} else {
+				r1.val
+			}
+			let y = if cmd == b'm' {
+				st.curY + r2.val
+			} else {
+				r2.val
+			}
+			out.Push(.MoveTo(x, y))
+			st.curX = x
+			st.curY = y
+			st.startX = x
+			st.startY = y
+			st.lastCmd = cmd
+			cmd = if cmd == b'm' { b'l' } else { b'L' }
+			i = r2.next
+		} else if cmd == b'L' || cmd == b'l' {
+			let r1 = try RequirePathNum(bs, i, "L missing x")
+			let r2 = try RequirePathNum(bs, r1.next, "L missing y")
+			let x = if cmd == b'l' {
+				st.curX + r1.val
+			} else {
+				r1.val
+			}
+			let y = if cmd == b'l' {
+				st.curY + r2.val
+			} else {
+				r2.val
+			}
+			out.Push(.LineTo(x, y))
+			st.curX = x
+			st.curY = y
+			st.lastCmd = cmd
+			i = r2.next
+		} else if cmd == b'H' || cmd == b'h' {
+			let r1 = try RequirePathNum(bs, i, "H missing x")
+			let x = if cmd == b'h' {
+				st.curX + r1.val
+			} else {
+				r1.val
+			}
+			out.Push(.LineTo(x, st.curY))
+			st.curX = x
+			st.lastCmd = cmd
+			i = r1.next
+		} else if cmd == b'V' || cmd == b'v' {
+			let r1 = try RequirePathNum(bs, i, "V missing y")
+			let y = if cmd == b'v' {
+				st.curY + r1.val
+			} else {
+				r1.val
+			}
+			out.Push(.LineTo(st.curX, y))
+			st.curY = y
+			st.lastCmd = cmd
+			i = r1.next
+		} else if cmd == b'C' || cmd == b'c' || cmd == b'S' || cmd == b's' {
+			i = try ParseCubicOrSmooth(bs, i, cmd, var st, out)
+		} else if cmd == b'Q' || cmd == b'q' || cmd == b'T' || cmd == b't' {
+			i = try ParseQuadOrSmooth(bs, i, cmd, var st, out)
+		} else if cmd == b'A' || cmd == b'a' {
+			i = try ParseArcCmd(bs, i, cmd, var st, out)
+		} else {
+			return .Err(PathErr("unexpected path command"))
+		}
+	}
+	.Ok(out.Len() - startLen)
 }
 
 /// Appends normalized absolute `PathCmd` entries parsed from `d` directly into `dst`,
@@ -133,279 +350,6 @@ pub fun ParsePathDataInto(d: String, dst: List[PathCmd]) -> I64 ! SvgError {
 	}
 }
 
-fun ParsePathDataAppend(bs: Slice[U8], out: List[PathCmd], startLen: I64) -> I64 ! SvgError {
-	let n = bs.Len()
-	var i: I64 = 0
-	var cmd: U8 = 0u8
-	var curX = 0.0
-	var curY = 0.0
-	var startX = 0.0
-	var startY = 0.0
-	var lastCtrlX = 0.0
-	var lastCtrlY = 0.0
-	var lastCmd: U8 = 0u8
-
-	for {
-		i = SkipSep(bs, i)
-		if i >= n {
-			break
-		}
-		if out.Len() - startLen >= MAX_PATH_COMMANDS {
-			return .Err(SvgError.New(.LimitExceeded, "path command count exceeds MAX_PATH_COMMANDS"))
-		}
-		if IsCmdByte(bs[i]) {
-			cmd = bs[i]
-			i += 1
-		} else if cmd == 0u8 {
-			return .Err(SvgError.New(.InvalidPath, "path data must begin with a command"))
-		}
-
-		if cmd == b'Z' || cmd == b'z' {
-			out.Push(.Close)
-			curX = startX
-			curY = startY
-			lastCmd = cmd
-			cmd = 0u8
-			continue
-		}
-
-		if cmd == b'M' || cmd == b'm' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "M missing x"))
-			}
-			let r2 = match ReadPathNumber(bs, r1.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "M missing y"))
-			}
-			let x = if cmd == b'm' { curX + r1.val } else { r1.val }
-			let y = if cmd == b'm' { curY + r2.val } else { r2.val }
-			out.Push(.MoveTo(x, y))
-			curX = x
-			curY = y
-			startX = x
-			startY = y
-			lastCmd = cmd
-			cmd = if cmd == b'm' { b'l' } else { b'L' }
-			i = r2.next
-		} else if cmd == b'L' || cmd == b'l' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "L missing x"))
-			}
-			let r2 = match ReadPathNumber(bs, r1.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "L missing y"))
-			}
-			let x = if cmd == b'l' { curX + r1.val } else { r1.val }
-			let y = if cmd == b'l' { curY + r2.val } else { r2.val }
-			out.Push(.LineTo(x, y))
-			curX = x
-			curY = y
-			lastCmd = cmd
-			i = r2.next
-		} else if cmd == b'H' || cmd == b'h' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "H missing x"))
-			}
-			let x = if cmd == b'h' { curX + r1.val } else { r1.val }
-			out.Push(.LineTo(x, curY))
-			curX = x
-			lastCmd = cmd
-			i = r1.next
-		} else if cmd == b'V' || cmd == b'v' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "V missing y"))
-			}
-			let y = if cmd == b'v' { curY + r1.val } else { r1.val }
-			out.Push(.LineTo(curX, y))
-			curY = y
-			lastCmd = cmd
-			i = r1.next
-		} else if cmd == b'C' || cmd == b'c' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "C missing x1"))
-			}
-			let r2 = match ReadPathNumber(bs, r1.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "C missing y1"))
-			}
-			let r3 = match ReadPathNumber(bs, r2.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "C missing x2"))
-			}
-			let r4 = match ReadPathNumber(bs, r3.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "C missing y2"))
-			}
-			let r5 = match ReadPathNumber(bs, r4.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "C missing x"))
-			}
-			let r6 = match ReadPathNumber(bs, r5.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "C missing y"))
-			}
-			let isRel = cmd == b'c'
-			let x1 = if isRel { curX + r1.val } else { r1.val }
-			let y1 = if isRel { curY + r2.val } else { r2.val }
-			let x2 = if isRel { curX + r3.val } else { r3.val }
-			let y2 = if isRel { curY + r4.val } else { r4.val }
-			let x = if isRel { curX + r5.val } else { r5.val }
-			let y = if isRel { curY + r6.val } else { r6.val }
-			out.Push(.CubicTo(x1, y1, x2, y2, x, y))
-			lastCtrlX = x2
-			lastCtrlY = y2
-			curX = x
-			curY = y
-			lastCmd = cmd
-			i = r6.next
-		} else if cmd == b'S' || cmd == b's' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "S missing x2"))
-			}
-			let r2 = match ReadPathNumber(bs, r1.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "S missing y2"))
-			}
-			let r3 = match ReadPathNumber(bs, r2.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "S missing x"))
-			}
-			let r4 = match ReadPathNumber(bs, r3.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "S missing y"))
-			}
-			let reflect = lastCmd == b'C' || lastCmd == b'c' || lastCmd == b'S' || lastCmd == b's'
-			let x1 = if reflect {
-				2.0 * curX - lastCtrlX
-			} else {
-				curX
-			}
-			let y1 = if reflect {
-				2.0 * curY - lastCtrlY
-			} else {
-				curY
-			}
-			let isRel = cmd == b's'
-			let x2 = if isRel { curX + r1.val } else { r1.val }
-			let y2 = if isRel { curY + r2.val } else { r2.val }
-			let x = if isRel { curX + r3.val } else { r3.val }
-			let y = if isRel { curY + r4.val } else { r4.val }
-			out.Push(.CubicTo(x1, y1, x2, y2, x, y))
-			lastCtrlX = x2
-			lastCtrlY = y2
-			curX = x
-			curY = y
-			lastCmd = cmd
-			i = r4.next
-		} else if cmd == b'Q' || cmd == b'q' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "Q missing x1"))
-			}
-			let r2 = match ReadPathNumber(bs, r1.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "Q missing y1"))
-			}
-			let r3 = match ReadPathNumber(bs, r2.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "Q missing x"))
-			}
-			let r4 = match ReadPathNumber(bs, r3.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "Q missing y"))
-			}
-			let isRel = cmd == b'q'
-			let x1 = if isRel { curX + r1.val } else { r1.val }
-			let y1 = if isRel { curY + r2.val } else { r2.val }
-			let x = if isRel { curX + r3.val } else { r3.val }
-			let y = if isRel { curY + r4.val } else { r4.val }
-			out.Push(.QuadTo(x1, y1, x, y))
-			lastCtrlX = x1
-			lastCtrlY = y1
-			curX = x
-			curY = y
-			lastCmd = cmd
-			i = r4.next
-		} else if cmd == b'T' || cmd == b't' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "T missing x"))
-			}
-			let r2 = match ReadPathNumber(bs, r1.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "T missing y"))
-			}
-			let reflect = lastCmd == b'Q' || lastCmd == b'q' || lastCmd == b'T' || lastCmd == b't'
-			let x1 = if reflect {
-				2.0 * curX - lastCtrlX
-			} else {
-				curX
-			}
-			let y1 = if reflect {
-				2.0 * curY - lastCtrlY
-			} else {
-				curY
-			}
-			let isRel = cmd == b't'
-			let x = if isRel { curX + r1.val } else { r1.val }
-			let y = if isRel { curY + r2.val } else { r2.val }
-			out.Push(.QuadTo(x1, y1, x, y))
-			lastCtrlX = x1
-			lastCtrlY = y1
-			curX = x
-			curY = y
-			lastCmd = cmd
-			i = r2.next
-		} else if cmd == b'A' || cmd == b'a' {
-			let r1 = match ReadPathNumber(bs, i) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "A missing rx"))
-			}
-			let r2 = match ReadPathNumber(bs, r1.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "A missing ry"))
-			}
-			let r3 = match ReadPathNumber(bs, r2.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "A missing rot"))
-			}
-			let r4 = match ReadArcFlag(bs, r3.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "A missing large-arc"))
-			}
-			let r5 = match ReadArcFlag(bs, r4.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "A missing sweep"))
-			}
-			let r6 = match ReadPathNumber(bs, r5.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "A missing x"))
-			}
-			let r7 = match ReadPathNumber(bs, r6.next) {
-				.Some(p) => p
-				.None => return .Err(SvgError.New(.InvalidPath, "A missing y"))
-			}
-			let isRel = cmd == b'a'
-			let x = if isRel { curX + r6.val } else { r6.val }
-			let y = if isRel { curY + r7.val } else { r7.val }
-			out.Push(.ArcTo(r1.val, r2.val, r3.val, r4.val, r5.val, x, y))
-			curX = x
-			curY = y
-			lastCmd = cmd
-			i = r7.next
-		} else {
-			return .Err(SvgError.New(.InvalidPath, "unexpected path command"))
-		}
-	}
-	.Ok(out.Len() - startLen)
-}
-
 /// Parses an SVG `d` path string into normalized absolute `PathCmd` entries.
 pub fun ParsePathData(d: String) -> List[PathCmd] ! SvgError {
 	let est = d.Len() / 6 + 4
@@ -413,209 +357,4 @@ pub fun ParsePathData(d: String) -> List[PathCmd] ! SvgError {
 	let out = List[PathCmd].WithCapacity(cap)
 	_ = try ParsePathDataAppend(d.Bytes(), out, 0)
 	.Ok(out)
-}
-
-fun AbsF64(v: F64) -> F64 {
-	if v < 0.0 { -v } else { v }
-}
-
-fun FlattenArc(
-	x1: F64,
-	y1: F64,
-	rxIn: F64,
-	ryIn: F64,
-	phiDeg: F64,
-	largeArc: Bool,
-	sweep: Bool,
-	x2: F64,
-	y2: F64,
-	mat: Affine2D,
-	dst: List[Pt2],
-) {
-	var rx = AbsF64(rxIn)
-	var ry = AbsF64(ryIn)
-	if rx < 1e-6 || ry < 1e-6 {
-		dst.Push(mat.Apply(x2, y2))
-		return
-	}
-	let phi = phiDeg * 3.141592653589793 / 180.0
-	let cosPhi = math.Cos(phi)
-	let sinPhi = math.Sin(phi)
-	let dx = (x1 - x2) * 0.5
-	let dy = (y1 - y2) * 0.5
-	let x1p = cosPhi * dx + sinPhi * dy
-	let y1p = -sinPhi * dx + cosPhi * dy
-	let rxSq = rx * rx
-	let rySq = ry * ry
-	let x1pSq = x1p * x1p
-	let y1pSq = y1p * y1p
-	let lam = x1pSq / rxSq + y1pSq / rySq
-	if lam > 1.0 {
-		let s = math.Sqrt(lam)
-		rx = rx * s
-		ry = ry * s
-	}
-	let rx2 = rx * rx
-	let ry2 = ry * ry
-	var num = rx2 * ry2 - rx2 * y1pSq - ry2 * x1pSq
-	let den = rx2 * y1pSq + ry2 * x1pSq
-	if num < 0.0 {
-		num = 0.0
-	}
-	let coefMag = if den > 1e-12 {
-		math.Sqrt(num / den)
-	} else {
-		0.0
-	}
-	let coef = if largeArc == sweep { -coefMag } else { coefMag }
-	let cxp = coef * (rx * y1p / ry)
-	let cyp = coef * -(ry * x1p / rx)
-	let cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5
-	let cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5
-
-	let ux = (x1p - cxp) / rx
-	let uy = (y1p - cyp) / ry
-	let vx = (-x1p - cxp) / rx
-	let vy = (-y1p - cyp) / ry
-	let theta1 = math.Atan2(uy, ux)
-	var dTheta = math.Atan2(ux * vy - uy * vx, ux * vx + uy * vy)
-	if !sweep && dTheta > 0.0 {
-		dTheta -= 6.283185307179586
-	} else if sweep && dTheta < 0.0 {
-		dTheta += 6.283185307179586
-	}
-	var segs = (AbsF64(dTheta) / 0.261799 + 1.0) as I64
-	if segs < 4 {
-		segs = 4
-	}
-	if segs > 64 {
-		segs = 64
-	}
-	// Incremental rotation avoids per-step transcendental Cos/Sin calls.
-	let step = dTheta / segs as F64
-	let cosStep = math.Cos(step)
-	let sinStep = math.Sin(step)
-	var cosA = math.Cos(theta1)
-	var sinA = math.Sin(theta1)
-	let cosPhiRx = cosPhi * rx
-	let sinPhiRy = sinPhi * ry
-	let sinPhiRx = sinPhi * rx
-	let cosPhiRy = cosPhi * ry
-	var k: I64 = 1
-	for k <= segs {
-		let nextCos = cosA * cosStep - sinA * sinStep
-		let nextSin = sinA * cosStep + cosA * sinStep
-		cosA = nextCos
-		sinA = nextSin
-		let px = cx + cosPhiRx * cosA - sinPhiRy * sinA
-		let py = cy + sinPhiRx * cosA + cosPhiRy * sinA
-		dst.Push(mat.Apply(px, py))
-		k += 1
-	}
-}
-
-/// Flattens `cmds` transformed by `mat` and appends polyline `Subpath`s into `dst`.
-pub fun FlattenPathInto(cmds: List[PathCmd], mat: Affine2D, dst: List[Subpath]) {
-	var curPts = List[Pt2].WithCapacity(16)
-	var curX = 0.0
-	var curY = 0.0
-	var startX = 0.0
-	var startY = 0.0
-
-	var i: I64 = 0
-	for i < cmds.Len() {
-		match cmds[i] {
-			.MoveTo(x, y) => {
-				if curPts.Len() > 0 {
-					dst.Push(Subpath{ pts: curPts; closed: false })
-					curPts = List[Pt2].WithCapacity(16)
-				}
-				curPts.Push(mat.Apply(x, y))
-				curX = x
-				curY = y
-				startX = x
-				startY = y
-			}
-			.LineTo(x, y) => {
-				if curPts.Len() == 0 {
-					curPts.Push(mat.Apply(curX, curY))
-				}
-				curPts.Push(mat.Apply(x, y))
-				curX = x
-				curY = y
-			}
-			.CubicTo(x1, y1, x2, y2, x, y) => {
-				if curPts.Len() == 0 {
-					curPts.Push(mat.Apply(curX, curY))
-				}
-				let steps: I64 = 16
-				let invSteps = 1.0 / 16.0
-				var k: I64 = 1
-				for k <= steps {
-					let t = k as F64 * invSteps
-					let mt = 1.0 - t
-					let mt2 = mt * mt
-					let t2 = t * t
-					let b0 = mt2 * mt
-					let b1 = 3.0 * mt2 * t
-					let b2 = 3.0 * mt * t2
-					let b3 = t2 * t
-					let px = b0 * curX + b1 * x1 + b2 * x2 + b3 * x
-					let py = b0 * curY + b1 * y1 + b2 * y2 + b3 * y
-					curPts.Push(mat.Apply(px, py))
-					k += 1
-				}
-				curX = x
-				curY = y
-			}
-			.QuadTo(x1, y1, x, y) => {
-				if curPts.Len() == 0 {
-					curPts.Push(mat.Apply(curX, curY))
-				}
-				let steps: I64 = 12
-				let invSteps = 1.0 / 12.0
-				var k: I64 = 1
-				for k <= steps {
-					let t = k as F64 * invSteps
-					let mt = 1.0 - t
-					let b0 = mt * mt
-					let b1 = 2.0 * mt * t
-					let b2 = t * t
-					let px = b0 * curX + b1 * x1 + b2 * x
-					let py = b0 * curY + b1 * y1 + b2 * y
-					curPts.Push(mat.Apply(px, py))
-					k += 1
-				}
-				curX = x
-				curY = y
-			}
-			.ArcTo(rx, ry, rot, largeArc, sweep, x, y) => {
-				if curPts.Len() == 0 {
-					curPts.Push(mat.Apply(curX, curY))
-				}
-				FlattenArc(curX, curY, rx, ry, rot, largeArc, sweep, x, y, mat, curPts)
-				curX = x
-				curY = y
-			}
-			.Close => {
-				if curPts.Len() > 0 {
-					dst.Push(Subpath{ pts: curPts; closed: true })
-					curPts = List[Pt2].WithCapacity(16)
-				}
-				curX = startX
-				curY = startY
-			}
-		}
-		i += 1
-	}
-	if curPts.Len() > 0 {
-		dst.Push(Subpath{ pts: curPts; closed: false })
-	}
-}
-
-/// Flattens `cmds` transformed by `mat` into polyline `Subpath`s ready for rendering.
-pub fun FlattenPath(cmds: List[PathCmd], mat: Affine2D) -> List[Subpath] {
-	let out = List[Subpath].WithCapacity(4)
-	FlattenPathInto(cmds, mat, out)
-	out
 }

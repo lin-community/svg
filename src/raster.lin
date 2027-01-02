@@ -4,425 +4,26 @@ import core.math
 import draw2d
 import image
 
-fun FillSubpaths(
-	var surf: draw2d.CanvasRgba,
-	w: I64,
-	h: I64,
-	subs: List[Subpath],
-	solidColor: U32,
-	grad: ?SvgGradient,
-	xs: List[F64],
-) {
-	if subs.Len() == 0 {
-		return
+fun IsSkippedTag(tb: Slice[U8]) -> Bool {
+	let n = tb.Len()
+	if n == 4 {
+		return AsciiEqIgnoreCase(tb, "defs") || AsciiEqIgnoreCase(tb, "stop") || AsciiEqIgnoreCase(tb, "desc")
 	}
-	let isSolid = match grad {
-		.Some(_) => false
-		.None => true
+	if n == 5 {
+		return AsciiEqIgnoreCase(tb, "title")
 	}
-	if isSolid && (solidColor & 0xFFu32) == 0u32 {
-		return
+	if n == 14 {
+		return AsciiEqIgnoreCase(tb, "lineargradient") || AsciiEqIgnoreCase(tb, "radialgradient")
 	}
-	var minX = w as F64
-	var maxX = 0.0
-	var minY = h as F64
-	var maxY = 0.0
-	var si: I64 = 0
-	for si < subs.Len() {
-		let pts = subs[si].pts
-		var pi: I64 = 0
-		for pi < pts.Len() {
-			let p = pts[pi]
-			if p.x < minX {
-				minX = p.x
-			}
-			if p.x > maxX {
-				maxX = p.x
-			}
-			if p.y < minY {
-				minY = p.y
-			}
-			if p.y > maxY {
-				maxY = p.y
-			}
-			pi += 1
-		}
-		si += 1
-	}
-	var yStart = minY as I64
-	var yEnd = (maxY + 1.0) as I64
-	if yStart < 0 {
-		yStart = 0
-	}
-	if yEnd > h {
-		yEnd = h
-	}
-	if yStart >= yEnd {
-		return
-	}
-	let invSpanX = 1.0 / (if maxX - minX > 1e-6 { maxX - minX } else { 1.0 })
-	let invSpanY = 1.0 / (if maxY - minY > 1e-6 { maxY - minY } else { 1.0 })
-	let solidOpaque = isSolid && (solidColor & 0xFFu32) == 0xFFu32
-
-	var y = yStart
-	for y < yEnd {
-		let scanY = y as F64 + 0.5
-		xs.Clear()
-		si = 0
-		for si < subs.Len() {
-			let pts = subs[si].pts
-			let pn = pts.Len()
-			if pn >= 3 {
-				var pi: I64 = 0
-				for pi < pn {
-					let p1 = pts[pi]
-					let nextIdx = if pi + 1 < pn { pi + 1 } else { 0 }
-					let p2 = pts[nextIdx]
-					if (p1.y <= scanY && p2.y > scanY) || (p2.y <= scanY && p1.y > scanY) {
-						let ix = p1.x + (scanY - p1.y) * (p2.x - p1.x) / (p2.y - p1.y)
-						xs.Push(ix)
-					}
-					pi += 1
-				}
-			}
-			si += 1
-		}
-		let xCount = xs.Len()
-		var xi: I64 = 1
-		for xi < xCount {
-			let cur = xs[xi]
-			var j = xi - 1
-			for j >= 0 && xs[j] > cur {
-				xs[j + 1] = xs[j]
-				j -= 1
-			}
-			xs[j + 1] = cur
-			xi += 1
-		}
-		xi = 0
-		for xi + 1 < xCount {
-			var xStart = (xs[xi] + 0.5) as I64
-			var xEnd = (xs[xi + 1] + 0.5) as I64
-			if xStart < 0 {
-				xStart = 0
-			}
-			if xEnd > w {
-				xEnd = w
-			}
-			let spanW = xEnd - xStart
-			if spanW > 0 {
-				if solidOpaque {
-					surf.HLine(xStart, y, spanW, solidColor)
-				} else {
-					match grad {
-						.None => {
-							var x = xStart
-							for x < xEnd {
-								surf.BlendPixel(x, y, solidColor)
-								x += 1
-							}
-						}
-						.Some(g) => {
-							let ny = (y as F64 - minY) * invSpanY
-							if g.isRadial {
-								let dy = ny - g.cy
-								let dy2 = dy * dy
-								let invR = 1.0 / (if g.r > 1e-6 { g.r } else { 0.5 })
-								var x = xStart
-								for x < xEnd {
-									let dx = (x as F64 - minX) * invSpanX - g.cx
-									let t = math.Sqrt(dx * dx + dy2) * invR
-									surf.BlendPixel(x, y, g.Sample(t))
-									x += 1
-								}
-							} else {
-								let gx = g.x2 - g.x1
-								let gy = g.y2 - g.y1
-								let denom = gx * gx + gy * gy
-								if denom > 1e-9 {
-									let invDenom = 1.0 / denom
-									let dtDx = invSpanX * gx * invDenom
-									let nx0 = (xStart as F64 - minX) * invSpanX
-									var t = ((nx0 - g.x1) * gx + (ny - g.y1) * gy) * invDenom
-									var x = xStart
-									for x < xEnd {
-										surf.BlendPixel(x, y, g.Sample(t))
-										t += dtDx
-										x += 1
-									}
-								} else {
-									var t = (xStart as F64 - minX) * invSpanX
-									var x = xStart
-									for x < xEnd {
-										surf.BlendPixel(x, y, g.Sample(t))
-										t += invSpanX
-										x += 1
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			xi += 2
-		}
-		y += 1
-	}
+	false
 }
 
-fun StrokeSubpaths(var surf: draw2d.CanvasRgba, subs: List[Subpath], color: U32, strokeW: F64) {
-	if (color & 0xFFu32) == 0u32 {
-		return
+@Inline
+fun ApproxMatrixScale(mat: Affine2D) -> F64 {
+	if mat.b == 0.0 && mat.c == 0.0 {
+		return (AbsF64(mat.a) + AbsF64(mat.d)) * 0.5
 	}
-	let thick = if strokeW < 1.0 { 1.0 } else { strokeW }
-	var si: I64 = 0
-	for si < subs.Len() {
-		let sub = subs[si]
-		let pn = sub.pts.Len()
-		if pn >= 2 {
-			var pi: I64 = 0
-			for pi < pn - 1 {
-				let p0 = sub.pts[pi]
-				let p1 = sub.pts[pi + 1]
-				surf.DrawLineAA(p0.x, p0.y, p1.x, p1.y, thick, color)
-				pi += 1
-			}
-			if sub.closed {
-				let pLast = sub.pts[pn - 1]
-				let pFirst = sub.pts[0]
-				surf.DrawLineAA(pLast.x, pLast.y, pFirst.x, pFirst.y, thick, color)
-			}
-		}
-		si += 1
-	}
-}
-
-fun ExtractGradientId(fillVal: String) -> ?String {
-	let bs = fillVal.Bytes()
-	var lo: I64 = 0
-	var hi = bs.Len()
-	for lo < hi && (bs[lo] == b' ' || bs[lo] == b'\t' || bs[lo] == b'\n' || bs[lo] == b'\r') {
-		lo += 1
-	}
-	for hi > lo && (bs[hi - 1] == b' ' || bs[hi - 1] == b'\t' || bs[hi - 1] == b'\n' || bs[hi - 1] == b'\r') {
-		hi -= 1
-	}
-	if hi - lo > 6 && bs[lo] == b'u' && bs[lo + 1] == b'r' && bs[lo + 2] == b'l' &&
-			bs[lo + 3] == b'(' && bs[lo + 4] == b'#' && bs[hi - 1] == b')' {
-		return .Some(fillVal[lo + 5..hi - 1])
-	}
-	.None
-}
-
-fun BuildShapePath(el: SvgElement) -> List[PathCmd] ! SvgError {
-	let tb = el.tag.Bytes()
-	if AsciiEqIgnoreCase(tb, "path") {
-		let d = el.GetAttrOr("d", "")
-		if d.Len() == 0 {
-			return .Ok([])
-		}
-		return ParsePathData(d)
-	}
-	if AsciiEqIgnoreCase(tb, "rect") {
-		let x = el.GetF64Or("x", 0.0)
-		let y = el.GetF64Or("y", 0.0)
-		let w = el.GetF64Or("width", 0.0)
-		let h = el.GetF64Or("height", 0.0)
-		if w <= 0.0 || h <= 0.0 {
-			return .Ok([])
-		}
-		var rx = el.GetF64Or("rx", 0.0)
-		var ry = el.GetF64Or("ry", rx)
-		if rx <= 0.0 && ry > 0.0 {
-			rx = ry
-		}
-		if rx > w * 0.5 {
-			rx = w * 0.5
-		}
-		if ry > h * 0.5 {
-			ry = h * 0.5
-		}
-		if rx > 0.0 && ry > 0.0 {
-			return .Ok([
-				.MoveTo(x + rx, y),
-				.LineTo(x + w - rx, y),
-				.ArcTo(rx, ry, 0.0, false, true, x + w, y + ry),
-				.LineTo(x + w, y + h - ry),
-				.ArcTo(rx, ry, 0.0, false, true, x + w - rx, y + h),
-				.LineTo(x + rx, y + h),
-				.ArcTo(rx, ry, 0.0, false, true, x, y + h - ry),
-				.LineTo(x, y + ry),
-				.ArcTo(rx, ry, 0.0, false, true, x + rx, y),
-				.Close,
-			])
-		}
-		return .Ok([.MoveTo(x, y), .LineTo(x + w, y), .LineTo(x + w, y + h), .LineTo(x, y + h), .Close])
-	}
-	if AsciiEqIgnoreCase(tb, "circle") {
-		let cx = el.GetF64Or("cx", 0.0)
-		let cy = el.GetF64Or("cy", 0.0)
-		let r = el.GetF64Or("r", 0.0)
-		if r <= 0.0 {
-			return .Ok([])
-		}
-		return .Ok([
-			.MoveTo(cx - r, cy),
-			.ArcTo(r, r, 0.0, true, true, cx + r, cy),
-			.ArcTo(r, r, 0.0, true, true, cx - r, cy),
-			.Close,
-		])
-	}
-	if AsciiEqIgnoreCase(tb, "ellipse") {
-		let cx = el.GetF64Or("cx", 0.0)
-		let cy = el.GetF64Or("cy", 0.0)
-		let rx = el.GetF64Or("rx", 0.0)
-		let ry = el.GetF64Or("ry", 0.0)
-		if rx <= 0.0 || ry <= 0.0 {
-			return .Ok([])
-		}
-		return .Ok([
-			.MoveTo(cx - rx, cy),
-			.ArcTo(rx, ry, 0.0, true, true, cx + rx, cy),
-			.ArcTo(rx, ry, 0.0, true, true, cx - rx, cy),
-			.Close,
-		])
-	}
-	if AsciiEqIgnoreCase(tb, "line") {
-		let x1 = el.GetF64Or("x1", 0.0)
-		let y1 = el.GetF64Or("y1", 0.0)
-		let x2 = el.GetF64Or("x2", 0.0)
-		let y2 = el.GetF64Or("y2", 0.0)
-		return .Ok([.MoveTo(x1, y1), .LineTo(x2, y2)])
-	}
-	let isPoly = AsciiEqIgnoreCase(tb, "polygon")
-	if isPoly || AsciiEqIgnoreCase(tb, "polyline") {
-		let nums = ParseSvgNumberList(el.GetAttrOr("points", ""))
-		let cmds = List[PathCmd].WithCapacity(nums.Len() / 2 + 1)
-		var i: I64 = 0
-		for i + 1 < nums.Len() {
-			if i == 0 {
-				cmds.Push(.MoveTo(nums[i], nums[i + 1]))
-			} else {
-				cmds.Push(.LineTo(nums[i], nums[i + 1]))
-			}
-			i += 2
-		}
-		if isPoly && cmds.Len() >= 2 {
-			cmds.Push(.Close)
-		}
-		return .Ok(cmds)
-	}
-	.Ok([])
-}
-
-fun ScaleColorAlpha(c: U32, factor: F64) -> U32 {
-	if factor >= 0.999 {
-		return c
-	}
-	let f = if factor <= 0.0 { 0.0 } else { factor }
-	let a = ((c & 0xFFu32) as F64 * f + 0.5) as U32
-	(c & 0xFFFFFF00u32) | (if a > 255u32 { 255u32 } else { a })
-}
-
-/// Fast path for axis-aligned solid-color `<rect>` (no rounded corners, no rotation/skew, no gradient),
-/// matching `FillSubpaths` scanline pixel coverage while delegating directly to `draw2d` SIMD rect fill.
-fun TryRenderAxisAlignedRect(
-	el: SvgElement,
-	mat: Affine2D,
-	fillStr: String,
-	strokeStr: String,
-	strokeW: F64,
-	fillOp: F64,
-	strokeOp: F64,
-	var surf: draw2d.CanvasRgba,
-	w: I64,
-	h: I64,
-) -> Bool ! SvgError {
-	if mat.b != 0.0 || mat.c != 0.0 {
-		return .Ok(false)
-	}
-	let rx = el.GetF64Or("rx", 0.0)
-	let ry = el.GetF64Or("ry", rx)
-	if rx > 0.0 || ry > 0.0 {
-		return .Ok(false)
-	}
-	if ExtractGradientId(fillStr).IsSome() {
-		return .Ok(false)
-	}
-	let x = el.GetF64Or("x", 0.0)
-	let y = el.GetF64Or("y", 0.0)
-	let rw = el.GetF64Or("width", 0.0)
-	let rh = el.GetF64Or("height", 0.0)
-	if rw <= 0.0 || rh <= 0.0 {
-		return .Ok(true)
-	}
-	let p0 = mat.Apply(x, y)
-	let p1 = mat.Apply(x + rw, y + rh)
-	let minX = if p0.x <= p1.x { p0.x } else { p1.x }
-	let maxX = if p0.x <= p1.x { p1.x } else { p0.x }
-	let minY = if p0.y <= p1.y { p0.y } else { p1.y }
-	let maxY = if p0.y <= p1.y { p1.y } else { p0.y }
-
-	if let .Some(fillCol) = try ParseSvgColor(fillStr) {
-		let col = ScaleColorAlpha(fillCol, fillOp)
-		let alpha = col & 0xFFu32
-		if alpha > 0u32 {
-			var xStart = if minX + 0.5 > 0.0 {
-				(minX + 0.5) as I64
-			} else {
-				0
-			}
-			var xEnd = if maxX + 0.5 > 0.0 {
-				(maxX + 0.5) as I64
-			} else {
-				0
-			}
-			if xStart > w {
-				xStart = w
-			}
-			if xEnd > w {
-				xEnd = w
-			}
-			var yStart = if minY > 0.0 { minY as I64 } else { 0 }
-			for yStart < h && yStart as F64 + 0.5 < minY {
-				yStart += 1
-			}
-			var yEnd = if maxY + 1.0 > 0.0 {
-				(maxY + 1.0) as I64
-			} else {
-				0
-			}
-			if yEnd > h {
-				yEnd = h
-			}
-			for yEnd > yStart && (yEnd - 1) as F64 + 0.5 >= maxY {
-				yEnd -= 1
-			}
-			let fw = xEnd - xStart
-			let fh = yEnd - yStart
-			if fw > 0 && fh > 0 {
-				if alpha == 0xFFu32 {
-					surf.FillRect(xStart, yStart, fw, fh, col)
-				} else {
-					surf.BlendRect(xStart, yStart, fw, fh, col)
-				}
-			}
-		}
-	}
-	if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
-		let col = ScaleColorAlpha(strokeCol, strokeOp)
-		if (col & 0xFFu32) > 0u32 {
-			let ax = if mat.a < 0.0 { -mat.a } else { mat.a }
-			let dy = if mat.d < 0.0 { -mat.d } else { mat.d }
-			let thick = strokeW * ((ax + dy) * 0.5)
-			let t = if thick < 1.0 { 1.0 } else { thick }
-			surf.DrawLineAA(p0.x, p0.y, p1.x, p0.y, t, col)
-			surf.DrawLineAA(p1.x, p0.y, p1.x, p1.y, t, col)
-			surf.DrawLineAA(p1.x, p1.y, p0.x, p1.y, t, col)
-			surf.DrawLineAA(p0.x, p1.y, p0.x, p0.y, t, col)
-		}
-	}
-	.Ok(true)
+	(math.Sqrt(mat.a * mat.a + mat.b * mat.b) + math.Sqrt(mat.c * mat.c + mat.d * mat.d)) * 0.5
 }
 
 fun RenderNode(
@@ -436,22 +37,59 @@ fun RenderNode(
 	var surf: draw2d.CanvasRgba,
 	w: I64,
 	h: I64,
-	xs: List[F64],
+	var xsOpt: ?List[F64],
 ) -> Unit ! SvgError {
 	let tb = el.tag.Bytes()
-	if AsciiEqIgnoreCase(tb, "defs") || AsciiEqIgnoreCase(tb, "lineargradient") ||
-			AsciiEqIgnoreCase(tb, "radialgradient") || AsciiEqIgnoreCase(tb, "stop") ||
-			AsciiEqIgnoreCase(tb, "title") || AsciiEqIgnoreCase(tb, "desc") {
+	if IsSkippedTag(tb) {
 		return .Ok(.())
 	}
-	let mat = match el.GetAttr("transform") {
-		.Some(tStr) => parentMat.Mul(try ParseTransform(tStr))
-		.None => parentMat
+	var transformStr = ""
+	var fillStr = inheritedFill
+	var strokeStr = inheritedStroke
+	var strokeW = inheritedStrokeW
+	var localOp = 1.0
+	var fillOpMul = 1.0
+	var strokeOpMul = 1.0
+	var dStr = ""
+	var ai: I64 = 0
+	let aLen = el.attrs.Len()
+	for ai < aLen {
+		let a = el.attrs[ai]
+		let al = a.name.Len()
+		if al == 1 && a.name == "d" {
+			dStr = a.value
+		} else if al == 4 && a.name == "fill" {
+			fillStr = a.value
+		} else if al == 6 && a.name == "stroke" {
+			strokeStr = a.value
+		} else if al == 7 && a.name == "opacity" {
+			if let .Some(v) = ParseFirstSvgNumber(a.value) {
+				localOp = v
+			}
+		} else if al == 9 && a.name == "transform" {
+			transformStr = a.value
+		} else if al == 12 {
+			if a.name == "stroke-width" {
+				if let .Some(v) = ParseFirstSvgNumber(a.value) {
+					strokeW = v
+				}
+			} else if a.name == "fill-opacity" {
+				if let .Some(v) = ParseFirstSvgNumber(a.value) {
+					fillOpMul = v
+				}
+			}
+		} else if al == 14 && a.name == "stroke-opacity" {
+			if let .Some(v) = ParseFirstSvgNumber(a.value) {
+				strokeOpMul = v
+			}
+		}
+		ai += 1
 	}
-	let fillStr = el.GetAttrOr("fill", inheritedFill)
-	let strokeStr = el.GetAttrOr("stroke", inheritedStroke)
-	let strokeW = el.GetF64Or("stroke-width", inheritedStrokeW)
-	let localOp = el.GetF64Or("opacity", 1.0)
+	let mat = if transformStr.Len() > 0 {
+		parentMat.Mul(try ParseTransform(transformStr))
+	} else {
+		parentMat
+	}
 	let effOp = inheritedOpacity * (if localOp < 0.0 {
 		0.0
 	} else if localOp > 1.0 {
@@ -459,38 +97,67 @@ fun RenderNode(
 	} else {
 		localOp
 	})
-	let fillOp = effOp * el.GetF64Or("fill-opacity", 1.0)
-	let strokeOp = effOp * el.GetF64Or("stroke-opacity", 1.0)
+	let fillOp = effOp * fillOpMul
+	let strokeOp = effOp * strokeOpMul
 
 	var renderedFast = false
-	if AsciiEqIgnoreCase(tb, "rect") {
-		renderedFast = try TryRenderAxisAlignedRect(el, mat, fillStr, strokeStr, strokeW, fillOp, strokeOp, var surf, w, h)
+	if tb.Len() == 4 {
+		if AsciiEqIgnoreCase(tb, "rect") {
+			renderedFast = try TryRenderAxisAlignedRect(el, mat, fillStr, strokeStr, strokeW, fillOp, strokeOp, var surf, w, h)
+		} else if AsciiEqIgnoreCase(tb, "path") && IsNonePaint(fillStr) && !IsNonePaint(strokeStr) {
+			if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
+				let scaled = ScaleColorAlpha(strokeCol, strokeOp)
+				renderedFast = try TryStrokeLinearPathFast(dStr, mat, var surf, scaled, strokeW * ApproxMatrixScale(mat))
+			}
+		}
 	}
 	if !renderedFast {
-		let cmds = try BuildShapePath(el)
+		let cmds = try BuildShapePath(el, tb)
 		if cmds.Len() > 0 {
-			let subs = FlattenPath(cmds, mat)
-			match ExtractGradientId(fillStr) {
-				.Some(gid) => {
-					if let .Some(g) = doc.gradients.Get(gid) {
-						FillSubpaths(var surf, w, h, subs, 0u32, .Some(g), xs)
+			let hasFill = !IsNonePaint(fillStr)
+			let hasStroke = !IsNonePaint(strokeStr)
+			if !hasFill && hasStroke {
+				if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
+					let curveBuf = List[Pt2].WithCapacity(16)
+					let scaled = ScaleColorAlpha(strokeCol, strokeOp)
+					StrokePathCmdsDirect(var surf, cmds, mat, scaled, strokeW * ApproxMatrixScale(mat), curveBuf)
+				}
+			} else if hasFill || hasStroke {
+				let subs = FlattenPath(cmds, mat)
+				if hasFill {
+					let xs = match xsOpt {
+						.Some(buf) => buf
+						.None => {
+							let buf = List[F64].WithCapacity(16)
+							xsOpt = .Some(buf)
+							buf
+						}
+					}
+					match ExtractGradientId(fillStr) {
+						.Some(gid) => {
+							if let .Some(g) = doc.gradients.Get(gid) {
+								FillSubpaths(var surf, w, h, subs, 0u32, .Some(g), xs)
+							}
+						}
+						.None => {
+							if let .Some(fillCol) = try ParseSvgColor(fillStr) {
+								FillSubpaths(var surf, w, h, subs, ScaleColorAlpha(fillCol, fillOp), .None, xs)
+							}
+						}
 					}
 				}
-				.None => {
-					if let .Some(fillCol) = try ParseSvgColor(fillStr) {
-						FillSubpaths(var surf, w, h, subs, ScaleColorAlpha(fillCol, fillOp), .None, xs)
+				if hasStroke {
+					if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
+						let scaled = ScaleColorAlpha(strokeCol, strokeOp)
+						StrokeSubpaths(var surf, subs, scaled, strokeW * ApproxMatrixScale(mat))
 					}
 				}
-			}
-			if let .Some(strokeCol) = try ParseSvgColor(strokeStr) {
-				let scaleApprox = (math.Sqrt(mat.a * mat.a + mat.b * mat.b) + math.Sqrt(mat.c * mat.c + mat.d * mat.d)) * 0.5
-				StrokeSubpaths(var surf, subs, ScaleColorAlpha(strokeCol, strokeOp), strokeW * scaleApprox)
 			}
 		}
 	}
 	var ci: I64 = 0
 	for ci < el.children.Len() {
-		try RenderNode(el.children[ci], doc, mat, fillStr, strokeStr, strokeW, effOp, var surf, w, h, xs)
+		try RenderNode(el.children[ci], doc, mat, fillStr, strokeStr, strokeW, effOp, var surf, w, h, var xsOpt)
 		ci += 1
 	}
 	.Ok(.())
@@ -512,7 +179,7 @@ fun RasterizeSvgOnCanvas(doc: SvgDocument, var canvas: draw2d.CanvasRgba, width:
 	let initStroke = doc.root.GetAttrOr("stroke", "none")
 	let initStrokeW = doc.root.GetF64Or("stroke-width", 1.0)
 	let initOp = doc.root.GetF64Or("opacity", 1.0)
-	let xs = List[F64].WithCapacity(16)
+	var xsOpt: ?List[F64] = .None
 	var ci: I64 = 0
 	for ci < doc.root.children.Len() {
 		try RenderNode(
@@ -526,7 +193,7 @@ fun RasterizeSvgOnCanvas(doc: SvgDocument, var canvas: draw2d.CanvasRgba, width:
 			var canvas,
 			width,
 			height,
-			xs,
+			var xsOpt,
 		)
 		ci += 1
 	}

@@ -1,0 +1,235 @@
+//! Zero-alloc SVG color parser supporting hex (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`),
+//! `rgb(...)`, `rgba(...)`, and CSS named colors.
+
+const SVG_HEX_LUT: Slice[I64] = [
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1, -1, 10, 11, 12, 13, 14, 15, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 10,
+	11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+]
+
+@Inline
+@NoGC
+fun ClampByte(v: F64) -> U8 {
+	if v <= 0.0 {
+		0u8
+	} else if v >= 255.0 {
+		255u8
+	} else {
+		(v + 0.5) as U8
+	}
+}
+
+@Cold
+fun ColorErr(msg: String, raw: String) -> SvgError {
+	SvgError.New(.InvalidColor, msg + raw)
+}
+
+@Inline
+fun ParseHexColor(s: Slice[U8], raw: String) -> ?U32 ! SvgError {
+	let hlen = s.Len() - 1
+	if hlen == 6 {
+		let r0 = SVG_HEX_LUT[s[1] as I64]
+		let r1 = SVG_HEX_LUT[s[2] as I64]
+		let g0 = SVG_HEX_LUT[s[3] as I64]
+		let g1 = SVG_HEX_LUT[s[4] as I64]
+		let b0 = SVG_HEX_LUT[s[5] as I64]
+		let b1 = SVG_HEX_LUT[s[6] as I64]
+		if (r0 | r1 | g0 | g1 | b0 | b1) < 0 {
+			return .Err(ColorErr("invalid hex color: ", raw))
+		}
+		return .Ok(.Some(PackRgba(((r0 << 4) | r1) as U8, ((g0 << 4) | g1) as U8, ((b0 << 4) | b1) as U8, 255u8)))
+	}
+	if hlen == 3 {
+		let r = SVG_HEX_LUT[s[1] as I64]
+		let g = SVG_HEX_LUT[s[2] as I64]
+		let b = SVG_HEX_LUT[s[3] as I64]
+		if (r | g | b) < 0 {
+			return .Err(ColorErr("invalid #RGB color: ", raw))
+		}
+		return .Ok(.Some(PackRgba((r * 17) as U8, (g * 17) as U8, (b * 17) as U8, 255u8)))
+	}
+	if hlen == 8 {
+		let r0 = SVG_HEX_LUT[s[1] as I64]
+		let r1 = SVG_HEX_LUT[s[2] as I64]
+		let g0 = SVG_HEX_LUT[s[3] as I64]
+		let g1 = SVG_HEX_LUT[s[4] as I64]
+		let b0 = SVG_HEX_LUT[s[5] as I64]
+		let b1 = SVG_HEX_LUT[s[6] as I64]
+		let a0 = SVG_HEX_LUT[s[7] as I64]
+		let a1 = SVG_HEX_LUT[s[8] as I64]
+		if (r0 | r1 | g0 | g1 | b0 | b1 | a0 | a1) < 0 {
+			return .Err(ColorErr("invalid hex color: ", raw))
+		}
+		return .Ok(.Some(PackRgba(((r0 << 4) | r1) as U8, ((g0 << 4) | g1) as U8, ((b0 << 4) | b1) as U8, ((a0 << 4) | a1) as U8)))
+	}
+	if hlen == 4 {
+		let r = SVG_HEX_LUT[s[1] as I64]
+		let g = SVG_HEX_LUT[s[2] as I64]
+		let b = SVG_HEX_LUT[s[3] as I64]
+		let a = SVG_HEX_LUT[s[4] as I64]
+		if (r | g | b | a) < 0 {
+			return .Err(ColorErr("invalid #RGBA color: ", raw))
+		}
+		return .Ok(.Some(PackRgba((r * 17) as U8, (g * 17) as U8, (b * 17) as U8, (a * 17) as U8)))
+	}
+	.Err(ColorErr("unsupported hex color length: ", raw))
+}
+
+fun ParseRgbFuncColor(s: Slice[U8]) -> ?U32 ! SvgError {
+	let len = s.Len()
+	if len > 6 && AsciiStartsWithIgnoreCase(s, "rgba(") {
+		var nums: Array[F64, 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+		if ParseUpTo6NumbersSlice(s[5..len - 1], var nums) < 4 {
+			return .Err(SvgError.New(.InvalidColor, "rgba() expects 4 components"))
+		}
+		let aRaw = nums[3]
+		let a = if aRaw <= 1.0 {
+			ClampByte(aRaw * 255.0)
+		} else {
+			ClampByte(aRaw)
+		}
+		return .Ok(.Some(PackRgba(ClampByte(nums[0]), ClampByte(nums[1]), ClampByte(nums[2]), a)))
+	}
+	if len > 5 && AsciiStartsWithIgnoreCase(s, "rgb(") {
+		var nums: Array[F64, 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+		if ParseUpTo6NumbersSlice(s[4..len - 1], var nums) < 3 {
+			return .Err(SvgError.New(.InvalidColor, "rgb() expects 3 components"))
+		}
+		return .Ok(.Some(PackRgba(ClampByte(nums[0]), ClampByte(nums[1]), ClampByte(nums[2]), 255u8)))
+	}
+	.Err(SvgError.New(.InvalidColor, "invalid rgb/rgba color"))
+}
+
+fun ParseNamedColor4(s: Slice[U8], c0: U8, raw: String) -> ?U32 ! SvgError {
+	if c0 == b'n' {
+		if AsciiEqIgnoreCase(s, "none") {
+			return .Ok(.None)
+		}
+		if AsciiEqIgnoreCase(s, "navy") {
+			return .Ok(.Some(PackRgba(15u8, 23u8, 42u8, 255u8)))
+		}
+	} else if c0 == b'b' && AsciiEqIgnoreCase(s, "blue") {
+		return .Ok(.Some(PackRgba(59u8, 130u8, 246u8, 255u8)))
+	} else if (c0 == b'c' && AsciiEqIgnoreCase(s, "cyan")) || (c0 == b'a' && AsciiEqIgnoreCase(s, "aqua")) {
+		return .Ok(.Some(PackRgba(6u8, 182u8, 212u8, 255u8)))
+	} else if c0 == b'g' {
+		if AsciiEqIgnoreCase(s, "gray") || AsciiEqIgnoreCase(s, "grey") {
+			return .Ok(.Some(PackRgba(107u8, 114u8, 128u8, 255u8)))
+		}
+		if AsciiEqIgnoreCase(s, "gold") {
+			return .Ok(.Some(PackRgba(255u8, 215u8, 0u8, 255u8)))
+		}
+	} else if c0 == b'l' && AsciiEqIgnoreCase(s, "lime") {
+		return .Ok(.Some(PackRgba(0u8, 255u8, 0u8, 255u8)))
+	} else if c0 == b't' && AsciiEqIgnoreCase(s, "teal") {
+		return .Ok(.Some(PackRgba(0u8, 128u8, 128u8, 255u8)))
+	} else if c0 == b'p' && AsciiEqIgnoreCase(s, "pink") {
+		return .Ok(.Some(PackRgba(236u8, 72u8, 153u8, 255u8)))
+	}
+	.Err(ColorErr("unknown color: ", raw))
+}
+
+fun ParseNamedColor5(s: Slice[U8], c0: U8, raw: String) -> ?U32 ! SvgError {
+	if c0 == b'b' {
+		if AsciiEqIgnoreCase(s, "black") {
+			return .Ok(.Some(PackRgba(0u8, 0u8, 0u8, 255u8)))
+		}
+		if AsciiEqIgnoreCase(s, "brown") {
+			return .Ok(.Some(PackRgba(165u8, 42u8, 42u8, 255u8)))
+		}
+	} else if c0 == b'w' && AsciiEqIgnoreCase(s, "white") {
+		return .Ok(.Some(PackRgba(255u8, 255u8, 255u8, 255u8)))
+	} else if c0 == b'g' && AsciiEqIgnoreCase(s, "green") {
+		return .Ok(.Some(PackRgba(34u8, 197u8, 94u8, 255u8)))
+	} else if c0 == b'o' && AsciiEqIgnoreCase(s, "olive") {
+		return .Ok(.Some(PackRgba(128u8, 128u8, 0u8, 255u8)))
+	} else if c0 == b'c' && AsciiEqIgnoreCase(s, "coral") {
+		return .Ok(.Some(PackRgba(255u8, 127u8, 80u8, 255u8)))
+	}
+	.Err(ColorErr("unknown color: ", raw))
+}
+
+fun ParseNamedColor6(s: Slice[U8], c0: U8, raw: String) -> ?U32 ! SvgError {
+	if c0 == b'i' && AsciiEqIgnoreCase(s, "indigo") {
+		return .Ok(.Some(PackRgba(99u8, 102u8, 241u8, 255u8)))
+	}
+	if c0 == b'y' && AsciiEqIgnoreCase(s, "yellow") {
+		return .Ok(.Some(PackRgba(234u8, 179u8, 8u8, 255u8)))
+	}
+	if c0 == b'o' && AsciiEqIgnoreCase(s, "orange") {
+		return .Ok(.Some(PackRgba(249u8, 115u8, 22u8, 255u8)))
+	}
+	if c0 == b'p' && AsciiEqIgnoreCase(s, "purple") {
+		return .Ok(.Some(PackRgba(168u8, 85u8, 247u8, 255u8)))
+	}
+	if c0 == b's' && AsciiEqIgnoreCase(s, "silver") {
+		return .Ok(.Some(PackRgba(192u8, 192u8, 192u8, 255u8)))
+	}
+	if c0 == b'm' && AsciiEqIgnoreCase(s, "maroon") {
+		return .Ok(.Some(PackRgba(128u8, 0u8, 0u8, 255u8)))
+	}
+	if c0 == b'v' && AsciiEqIgnoreCase(s, "violet") {
+		return .Ok(.Some(PackRgba(139u8, 92u8, 246u8, 255u8)))
+	}
+	.Err(ColorErr("unknown color: ", raw))
+}
+
+/// Parses an SVG color literal (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, or CSS names).
+/// Returns `.None` for `""` or `"none"`. Zero allocations on success.
+pub fun ParseSvgColor(raw: String) -> ?U32 ! SvgError {
+	let all = raw.Bytes()
+	var lo: I64 = 0
+	var hi = all.Len()
+	for lo < hi && IsSvgWs(all[lo]) {
+		lo += 1
+	}
+	for hi > lo && IsSvgWs(all[hi - 1]) {
+		hi -= 1
+	}
+	let len = hi - lo
+	if len == 0 {
+		return .Ok(.None)
+	}
+	let s = all[lo..hi]
+	let b0 = s[0]
+	if b0 == b'#' {
+		return ParseHexColor(s, raw)
+	}
+	if s[len - 1] == b')' {
+		return ParseRgbFuncColor(s)
+	}
+	let c0 = AsciiLowerByte(b0)
+	if len == 4 {
+		return ParseNamedColor4(s, c0, raw)
+	}
+	if len == 5 {
+		return ParseNamedColor5(s, c0, raw)
+	}
+	if len == 6 {
+		return ParseNamedColor6(s, c0, raw)
+	}
+	if len == 3 && c0 == b'r' && AsciiEqIgnoreCase(s, "red") {
+		return .Ok(.Some(PackRgba(239u8, 68u8, 68u8, 255u8)))
+	}
+	if len == 7 {
+		if (c0 == b'f' && AsciiEqIgnoreCase(s, "fuchsia")) || (c0 == b'm' && AsciiEqIgnoreCase(s, "magenta")) {
+			return .Ok(.Some(PackRgba(255u8, 0u8, 255u8, 255u8)))
+		}
+		if c0 == b'c' && AsciiEqIgnoreCase(s, "crimson") {
+			return .Ok(.Some(PackRgba(220u8, 20u8, 60u8, 255u8)))
+		}
+	} else if len == 11 && c0 == b't' && AsciiEqIgnoreCase(s, "transparent") {
+		return .Ok(.Some(0u32))
+	} else if len == 12 && c0 == b'c' && AsciiEqIgnoreCase(s, "currentcolor") {
+		return .Ok(.Some(PackRgba(15u8, 23u8, 42u8, 255u8)))
+	}
+	.Err(ColorErr("unknown color: ", raw))
+}
